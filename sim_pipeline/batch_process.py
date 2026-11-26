@@ -41,7 +41,7 @@ import pandas as pd
 import yaml
 import ipdb
 
-from modules import peek, peek_fits  # noqa: F401  (debug helpers, for ipdb breakpoints)
+from modules import peek, peek_fits, show  # noqa: F401  (debug helpers, for ipdb)
 from modules.core import astrophysical
 from modules.core.calculator.extracted_cube import assemble_extracted_spectra_cubes
 
