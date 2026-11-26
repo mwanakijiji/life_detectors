@@ -1,0 +1,146 @@
+% The math behind R_m in sim_pipeline/modules/core/instrumental/transmission.py
+% (generate_instrument_transmission). Build: latexmk -pdf transmission_response_math.tex
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{hyperref}
+
+\newcommand{\vb}{\mathbf{b}}
+\newcommand{\vx}{\mathbf{x}}
+\newcommand{\vth}{\bm{\theta}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{On-sky response of an interferometer output, $R_m(\vth,\lambda)$}
+\author{Notes for \code{generate\_instrument\_transmission}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent These notes describe how \code{sim\_pipeline/modules/core/instrumental/transmission.py}
+computes the transmission screens. The response follows Dannert et al.\ (2025), Eqn.~B12, and
+Lay (2004), Eqn.~3. Polarization is ignored.
+
+\section{Setup}
+The aperture-array YAML defines the following:
+\begin{itemize}
+  \item apertures $j = 1,\dots,N$, each with field amplitude $A_j$ and position
+        $\vx_j = (y_j, x_j)$~[m];
+  \item outputs $m$, each with a combiner phase $\varphi_{mj}$ for every arm $j$
+        (\code{phase\_vector\_deg}).
+\end{itemize}
+A point source sits at sky offset $\vth = (\theta_y, \theta_x)$~[rad] and is observed at
+wavelength $\lambda$.
+
+\section{Field and intensity at output $m$}
+Arm $j$ adds a geometric phase $(2\pi/\lambda)\,\vx_j\cdot\vth$ to its combiner phase, so
+\begin{equation}
+  E_m(\vth,\lambda) = \sum_{j=1}^{N} A_j
+  \exp\!\left( i\left[\varphi_{mj} + \frac{2\pi}{\lambda}\,\vx_j\cdot\vth\right]\right).
+\end{equation}
+The detector measures the intensity $R_m = E_m E_m^{*}$. This is a real quantity (photons),
+not a complex amplitude:
+\begin{equation}
+  R_m(\vth,\lambda) = \sum_{j=1}^{N}\sum_{k=1}^{N} A_j A_k
+  \cos\!\left(\Delta\varphi_{jk} + \frac{2\pi}{\lambda}\,\vb_{jk}\cdot\vth\right),
+  \label{eq:double}
+\end{equation}
+where
+\begin{equation}
+  \Delta\varphi_{jk} = \varphi_{mk} - \varphi_{mj}, \qquad
+  \vb_{jk} = \vx_k - \vx_j, \qquad
+  \vb_{jk}\cdot\vth = \Delta y\,\theta_y + \Delta x\,\theta_x .
+\end{equation}
+Each pair contributes
+$\exp(i[\varphi_{mj}-\varphi_{mk} + (2\pi/\lambda)(\vx_j-\vx_k)\cdot\vth])$. The $(j,k)$ and
+$(k,j)$ terms are complex conjugates of each other, so their imaginary parts cancel. Because
+$\cos$ is even, the real part can be written with the argument
+$\Delta\varphi_{jk} + (2\pi/\lambda)\vb_{jk}\cdot\vth$.
+
+\section{Halving the double sum}
+Eqn.~\eqref{eq:double} has $N^2$ terms:
+\begin{itemize}
+  \item \textbf{Diagonal} ($j=k$): $\Delta\varphi_{jj}=0$ and $\vb_{jj}=0$, so each term is
+        $A_j^2$, a constant over the sky.
+  \item \textbf{Off-diagonal}: the $(k,j)$ term equals the $(j,k)$ term with both
+        $\Delta\varphi$ and $\vb$ negated. Since $\cos$ is even, the two are equal.
+\end{itemize}
+The code therefore loops over the $N(N-1)/2$ unique baselines only:
+\begin{equation}
+  \boxed{\;
+  R_m(\vth,\lambda) = \sum_{j} A_j^2
+  \;+\; 2\sum_{j<k} A_j A_k
+  \cos\!\left(\Delta\varphi_{jk} + \frac{2\pi}{\lambda}\,\vb_{jk}\cdot\vth\right)
+  \;}
+  \label{eq:rm}
+\end{equation}
+In the code, \code{R\_theta\_vec} starts as $\sum_j A_j^2$ everywhere. A single work buffer
+\code{phase} then holds $\Delta\varphi_{jk} + (2\pi/\lambda)\,\vb_{jk}\cdot\vth$ for each
+baseline in turn. The cosine is taken in place, and the buffer is added to
+\code{R\_theta\_vec} with weight $2A_jA_k$.
+
+\section{Normalization}
+The maximum of $|E_m|^2$ occurs with all arms in phase and equals
+$\bigl(\sum_j A_j\bigr)^2$. With \code{normalize=True}, the code returns
+\begin{equation}
+  T_m = \frac{R_m}{\bigl(\sum_j A_j\bigr)^2} \in [0,1].
+\end{equation}
+
+\section{Wavelength dependence (\code{wavel\_m = "polychromatic"})}
+In Eqn.~\eqref{eq:rm}, only the factor $2\pi/\lambda$ depends on wavelength. The code
+computes $\vb_{jk}\cdot\vth$ once per baseline on the $(N_y,N_x)$ sky grid and broadcasts it
+against $2\pi/\lambda_i$ (array \code{k\_wave}, shape $(n_\lambda,1,1)$) for every wavelength
+$\lambda_i$ of the incident-flux cubes. Those wavelengths come from the function
+\code{incident\_cube\_wavelengths} in \code{utils/helpers/wavelengths.py}: 100 linear steps over
+\code{[wavelength\_range]} min--max. The scene cubes are built from the same function.
+
+The screens therefore have shape $(n_\lambda, N_y, N_x)$, the same as the scene cubes
+$F(\lambda_i, y, x)$, and the transmitted scene is the element-wise product
+$F(\lambda_i,y,x)\,T_m(\lambda_i,y,x)$. Along $\vb_{jk}$, the fringe period on the sky is
+$\lambda/|\vb_{jk}|$, so the pattern expands linearly with $\lambda$.
+
+A float \code{wavel\_m} (default $11\,\mu$m) runs the same calculation with a single
+wavelength and drops the wavelength axis. That one screen then multiplies every wavelength
+slice of the scene.
+
+\section{Rotation by \code{angle\_deg}, done exactly}
+Rotating a screen on the sky by $\alpha$ gives
+$T_m^{\alpha}(\vth) = T_m\bigl(\mathsf{R}(-\alpha)\,\vth\bigr)$. Because $\mathsf{R}$ is
+orthogonal,
+\begin{equation}
+  \vb\cdot\mathsf{R}(-\alpha)\,\vth = \bigl(\mathsf{R}(\alpha)\,\vb\bigr)\cdot\vth .
+\end{equation}
+The rotated screen is therefore the screen of the array with every aperture position, and
+hence every baseline, rotated by $\alpha$. In the code's $(y,x)$ component order:
+\begin{equation}
+  \begin{pmatrix} y' \\ x' \end{pmatrix} =
+  \begin{pmatrix} \cos\alpha & -\sin\alpha \\ \sin\alpha & \cos\alpha \end{pmatrix}
+  \begin{pmatrix} y \\ x \end{pmatrix}.
+\end{equation}
+This replaces the earlier approach of applying \code{scipy.ndimage.rotate(\dots, axes=(1,2))}
+to the finished screens. The direction of rotation was checked against the old method: at
+$\alpha = 30^\circ$ and $117^\circ$ the two agree to $\sim 5\times10^{-5}$ inside the field,
+and the residual is the old method's spline-interpolation error. Rotating the baselines
+instead has three advantages:
+\begin{itemize}
+  \item no interpolation error;
+  \item no zero-filled corners;
+  \item no extra cost per wavelength. With the old method, every slice of a polychromatic
+        cube would have needed its own rotation.
+\end{itemize}
+The sky-coordinate slices (\code{YY}, \code{XX}) are not rotated.
+
+\section{Manual stellar mask (\code{override\_stellar\_mask})}
+On the dark outputs only, the mask is applied after normalization: every pixel within 4~pix
+of the centre is set to \code{[nulling] nulling\_factor}, at every wavelength. This is a
+stop-gap until geometric stellar leakage is modelled.
+
+\section{Cost}
+The calculation takes one cosine per baseline, per pixel, per wavelength:
+$\tfrac{1}{2}N(N-1)\,n_\lambda N_y N_x$. For the double Bracewell ($N=4$, 6 baselines) with
+$n_\lambda=100$ and $1001^2$ pixels, that is $\approx 6\times10^{8}$ per output. At that size,
+the returned float64 cube of shape $(6, n_\lambda, N_y, N_x)$ takes about 4.8\,GB.
+
+\end{document}
