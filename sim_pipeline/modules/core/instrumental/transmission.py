@@ -36,6 +36,97 @@ POLYCHROMATIC = "polychromatic"
 # (2e7 complex128 = 320 MB); the wavelengths are processed in chunks of this size
 _FIELD_CHUNK_ELEMENTS = 20_000_000
 
+# radius (sky pixels) of the manual stellar mask put on the dark outputs when
+# override_stellar_mask is set
+STELLAR_MASK_RADIUS_PIX = 4
+
+# relative tolerance of the screen flux-conservation check
+_FLUX_CONSERVATION_RTOL = 1e-6
+
+
+def stellar_mask(n_pix: int) -> np.ndarray:
+    """
+    Boolean (n_pix, n_pix) map, True inside the manual stellar mask: a circular
+    region of radius STELLAR_MASK_RADIUS_PIX over the star at the centre of the sky
+    grid. Used both to apply the mask (dark outputs) and to skip it in the flux
+    conservation check, so the two always cover the same pixels.
+    """
+    # mask a central circular region over the star
+    mask_radius_pix = STELLAR_MASK_RADIUS_PIX
+    cy, cx = n_pix // 2, n_pix // 2
+    y_idx, x_idx = np.ogrid[:n_pix, :n_pix]
+    circular_mask = (y_idx - cy) ** 2 + (x_idx - cx) ** 2 <= mask_radius_pix**2
+    return circular_mask
+
+
+def check_screen_flux_conservation(
+    output_screens: np.ndarray,
+    combiner: np.ndarray,
+    max_response: float,
+    exclude_mask: np.ndarray | None = None,
+    angle_deg: float = 0.0,
+    rtol: float = _FLUX_CONSERVATION_RTOL,
+) -> float:
+    """
+    Check that the output screens conserve flux: summed over the outputs, the
+    response must be the same at every sky position (and wavelength).
+
+    For a combiner matrix C (row m = A_j exp(i phi_mj) of output m), the summed
+    response at sky position theta is e^H (C^H C) e, with |e_j| = 1. It is constant
+    over the sky iff C^H C is diagonal (a lossless combiner), and then equals
+    trace(C^H C) / max_response; for the double Bracewell with unit amplitudes and
+    normalize=True that is 16 / 16 = 1.
+
+    INPUTS:
+        output_screens: (n_out, n_wavel, n_pix, n_pix) responses of the outputs
+        combiner: (n_out, N_ap) complex combiner matrix C
+        max_response: the normalization the screens were divided by
+        exclude_mask: (n_pix, n_pix) bool, True where pixels are skipped (the manual
+            stellar mask, which removes flux on purpose); None = check every pixel
+        angle_deg: screen rotation angle (for the error message only)
+
+    Returns the expected summed response. Raises ValueError if the combiner is not
+    lossless, or if the summed screens differ from the expected value by more than
+    rtol anywhere outside exclude_mask.
+    """
+    gram = combiner.conj().T @ combiner  # (N_ap, N_ap)
+    off_diag = gram - np.diag(np.diag(gram))
+    if np.max(np.abs(off_diag)) > 1e-9 * np.max(np.abs(gram)):
+        raise ValueError(
+            "The aperture-array outputs do not form a lossless combiner (C^H C is not "
+            "diagonal), so the output screens cannot conserve flux: check the "
+            f"phase_vector_deg of the outputs. C^H C =\n{np.round(gram, 6)}"
+        )
+    expected = float(np.trace(gram).real) / max_response
+
+    keep = None if exclude_mask is None else ~exclude_mask
+    worst_dev, worst_wavel = 0.0, 0
+    # one wavelength at a time, so no full-size temporary for polychromatic screens
+    for i_wavel in range(output_screens.shape[1]):
+        summed = output_screens[:, i_wavel].sum(axis=0)
+        if keep is not None:
+            summed = summed[keep]
+        dev = float(np.max(np.abs(summed - expected)))
+        if dev > worst_dev:
+            worst_dev, worst_wavel = dev, i_wavel
+    if worst_dev > rtol * abs(expected):
+        raise ValueError(
+            f"Transmission screens do not conserve flux at angle {angle_deg:.2f} deg: "
+            f"the {output_screens.shape[0]} output screens sum to values up to "
+            f"{worst_dev:.3g} away from {expected:.6g} (wavelength index "
+            f"{worst_wavel}), outside the stellar mask"
+        )
+    logging.info(
+        "Flux conservation of transmission screens at angle %.2f deg: outputs sum to "
+        "%.6g (max deviation %.2g%s)",
+        angle_deg,
+        expected,
+        worst_dev,
+        ", stellar mask excluded" if exclude_mask is not None else "",
+    )
+
+    return expected
+
 
 def format_transmission_fits_name(angle_deg: float) -> str:
     """``transmission_instrument_response_angle_{angle:06.2f}.fits``"""
@@ -286,11 +377,8 @@ def generate_instrument_transmission(
             logging.info(
                 "Star is manually being nulled to %s on %s", nulling_factor, output_name
             )
-            # mask a central circular region over the star
-            mask_radius_pix = 4
-            cy, cx = n_pix // 2, n_pix // 2
-            y_idx, x_idx = np.ogrid[:n_pix, :n_pix]
-            circular_mask = (y_idx - cy) ** 2 + (x_idx - cx) ** 2 <= mask_radius_pix**2
+            # mask a central circular region over the star (see stellar_mask)
+            circular_mask = stellar_mask(n_pix)
             out[..., circular_mask] = nulling_factor
 
     # cube of all outputs, slices ordered as TRANSMISSION_CUBE_SLICES:
@@ -304,6 +392,8 @@ def generate_instrument_transmission(
         slice_name: t for t, (slice_name, _, _) in enumerate(TRANSMISSION_CUBE_SLICES[:4])
     }
     filled_outputs = set()
+    # combiner matrix rows (A_j exp(i phi_mj)), in slice order, for the flux check
+    combiner = np.zeros((len(output_slice_index), N_apertures), dtype=complex)
     for output in aperture_array_definition["outputs"]:
         if output["name"] not in output_slice_index:
             logging.warning(
@@ -318,6 +408,9 @@ def generate_instrument_transmission(
             output_name=output["name"],
             out=transmission_instrument_response_cube[output_slice_index[output["name"]]],
         )
+        combiner[output_slice_index[output["name"]]] = A_vec * np.exp(
+            1j * np.deg2rad(output["phase_vector_deg"])
+        )
         filled_outputs.add(output["name"])
     missing_outputs = set(output_slice_index) - filled_outputs
     if missing_outputs:
@@ -328,6 +421,16 @@ def generate_instrument_transmission(
     # sky coordinates straight from the grid (not rotated), same at every wavelength
     transmission_instrument_response_cube[4] = axis_arcsec[:, None]  # y vals
     transmission_instrument_response_cube[5] = axis_arcsec[None, :]  # x vals
+
+    # flux conservation: the output screens must sum to the same value everywhere,
+    # except inside the manual stellar mask, which removes flux on purpose
+    check_screen_flux_conservation(
+        transmission_instrument_response_cube[: len(output_slice_index)],
+        combiner,
+        max_response,
+        exclude_mask=stellar_mask(n_pix) if override_stellar_mask else None,
+        angle_deg=angle_deg,
+    )
 
     # # check: double Bracewell should look like HOSTS
     # if plot:
