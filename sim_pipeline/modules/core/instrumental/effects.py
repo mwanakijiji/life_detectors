@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List

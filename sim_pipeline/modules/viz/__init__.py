@@ -1,5 +1,6 @@
 """Visualization helpers: pure plot functions for pipeline FYI figures."""
 
+import matplotlib.pyplot as plt
 from astropy.visualization import quantity_support
 
 

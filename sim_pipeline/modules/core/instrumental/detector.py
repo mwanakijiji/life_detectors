@@ -4,6 +4,7 @@ law).
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 
 import astropy.units as u

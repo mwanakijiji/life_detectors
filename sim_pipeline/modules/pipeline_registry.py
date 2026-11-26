@@ -8,6 +8,7 @@ flow — this module does not orchestrate execution.
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import importlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar

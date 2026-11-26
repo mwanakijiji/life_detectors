@@ -1,5 +1,6 @@
 """Shared type aliases for annotations across the pipeline."""
 
+import matplotlib.pyplot as plt
 import configparser
 from typing import Any, Dict, Union
 

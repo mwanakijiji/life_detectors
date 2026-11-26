@@ -1,5 +1,6 @@
 """Spectrum generation and sample data helpers."""
 
+import matplotlib.pyplot as plt
 import configparser
 import glob
 import logging

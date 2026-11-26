@@ -1,5 +1,6 @@
 """Planet spectrum providers: from a planet-population row, or one model file."""
 
+import matplotlib.pyplot as plt
 import logging
 from typing import Optional, Protocol, Tuple, Union
 

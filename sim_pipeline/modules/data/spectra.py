@@ -5,6 +5,7 @@ This module provides classes and functions for loading and managing
 spectral data from files and handling different spectral formats.
 """
 
+import matplotlib.pyplot as plt
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 

@@ -12,6 +12,7 @@ fluxes eta_i. Dispersion runs along x, so each column is one spectral element.
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 
 import numpy as np

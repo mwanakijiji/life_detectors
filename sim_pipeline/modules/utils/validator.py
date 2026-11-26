@@ -5,6 +5,7 @@ This module validates configuration files to ensure all required
 parameters are present and have valid values.
 """
 
+import matplotlib.pyplot as plt
 import logging
 from typing import Any, Dict, List
 

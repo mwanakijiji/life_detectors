@@ -7,6 +7,7 @@ stars, exoplanets, exozodiacal disks, and zodiacal backgrounds.
 Sky coordinate convention: y first, x second (see instrumental.py module doc).
 """
 
+import matplotlib.pyplot as plt
 import configparser
 import logging
 from typing import Optional

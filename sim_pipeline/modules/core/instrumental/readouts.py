@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Sequence

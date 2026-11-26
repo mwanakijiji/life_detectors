@@ -18,6 +18,7 @@ One (QE, DC) permutation's cube is a slice: ``ds.sel(qe=..., dark_current=...)``
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 import os
 from typing import Iterable, Optional, Sequence

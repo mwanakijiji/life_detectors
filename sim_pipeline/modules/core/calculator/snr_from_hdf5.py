@@ -1,5 +1,6 @@
 """HDF5 slot reading and SNR cube assembly from pipeline outputs."""
 
+import matplotlib.pyplot as plt
 import glob
 import logging
 import os

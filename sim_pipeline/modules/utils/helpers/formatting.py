@@ -1,5 +1,6 @@
 """Plot title and label formatting helpers."""
 
+import matplotlib.pyplot as plt
 import configparser
 from typing import Optional
 

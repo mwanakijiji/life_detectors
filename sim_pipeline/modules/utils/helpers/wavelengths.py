@@ -1,6 +1,7 @@
 """The wavelength grid shared by the astrophysical scene cubes and the polychromatic
 transmission screens, so that the two can be multiplied slice by slice."""
 
+import matplotlib.pyplot as plt
 import numpy as np
 from astropy import units as u
 

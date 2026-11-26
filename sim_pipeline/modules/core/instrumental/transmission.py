@@ -1,5 +1,6 @@
 """Interferometric transmission screens and passing the sky scene through them."""
 
+import matplotlib.pyplot as plt
 import logging
 from typing import Sequence
 

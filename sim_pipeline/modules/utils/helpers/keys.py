@@ -1,5 +1,6 @@
 """Float and HDF5 key helpers."""
 
+import matplotlib.pyplot as plt
 import re
 from pathlib import Path
 from typing import Any, Optional, Union

@@ -87,9 +87,11 @@ def plot_extracted_spectra(
         entry = spectra_with_wavel[channel_name]
         wavel_um = entry["wavel"].to_value("um")
         total = None
+        positive_values = []  # positive values of every curve, to set the log y-range
         for component, spectrum in entry["spectra_adu"].items():
             values = np.asarray(spectrum[i_dc, i_readout].to_value("adu"), dtype=float)
             total = values.copy() if total is None else total + values
+            positive_values.append(values[values > 0])
             label = format_astro_source_label(component)
             if np.all(values == 0):
                 label += " (all zero)"
@@ -98,6 +100,7 @@ def plot_extracted_spectra(
             ax.plot(
                 wavel_um, total, drawstyle="steps-mid", color="k", lw=2.0, label="Total"
             )
+            positive_values.append(total[total > 0])
             error = entry.get("error_adu")
             if error is not None:
                 sigma = np.asarray(error[i_dc, i_readout].to_value("adu"), dtype=float)
@@ -110,10 +113,18 @@ def plot_extracted_spectra(
                     alpha=0.2,
                     label="Total ± 1σ",
                 )
-            positive = total[total > 0]
+
+            # log y-scale, spanning the faintest positive component (e.g. the
+            # exoplanet next to the star) up to the brightest curve. Zero and negative
+            # values cannot be shown on a log axis (all-zero components are flagged
+            # in the legend); the lower edge is floored at 1e-15 x the maximum so
+            # rounding-level values do not stretch the axis over many decades
+            positive = np.concatenate(positive_values)
             if positive.size:
-                # symlog keeps zero-valued components visible next to bright ones
-                ax.set_yscale("symlog", linthresh=max(positive.min(), 1e-12))
+                y_max = positive.max()
+                y_min = max(positive.min(), y_max * 1e-15)
+                ax.set_yscale("log")
+                ax.set_ylim(y_min / 2, y_max * 2)
 
         # secondary x axis: detector pixel column along the spectrum
         transforms = _wavel_pixel_transforms(entry)

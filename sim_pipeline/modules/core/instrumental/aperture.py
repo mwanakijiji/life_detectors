@@ -1,5 +1,6 @@
 """Telescope aperture and the post-aperture beam (instrument optical backgrounds)."""
 
+import matplotlib.pyplot as plt
 import logging
 from typing import List, Sequence
 

@@ -19,6 +19,7 @@ batch_process), and the subdirectory is created on first use.
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import logging
 import os
 from datetime import datetime

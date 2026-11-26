@@ -5,6 +5,7 @@ This module handles loading and saving YAML configuration files
 that define all parameters for noise calculations.
 """
 
+import matplotlib.pyplot as plt
 import configparser
 import logging
 import os

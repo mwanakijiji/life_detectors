@@ -1,5 +1,6 @@
 """InstrumentDepTerms: instrument-side state and the per-angle pipeline stages."""
 
+import matplotlib.pyplot as plt
 import logging
 import os
 from typing import Dict, List

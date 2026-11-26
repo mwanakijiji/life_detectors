@@ -22,6 +22,7 @@ Comment convention at each call below:
     #          "plot only" = written only if [tasks] print_fyi_plots / plot=True)
 """
 
+import matplotlib.pyplot as plt
 import configparser
 import copy
 import logging

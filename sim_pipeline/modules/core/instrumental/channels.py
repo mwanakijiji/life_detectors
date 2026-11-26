@@ -1,5 +1,6 @@
 """Per-output-channel state (signals, detector, readouts, extracted spectra)."""
 
+import matplotlib.pyplot as plt
 from dataclasses import dataclass, field
 from typing import Optional
 

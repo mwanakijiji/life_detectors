@@ -1,5 +1,6 @@
 """S/N cube dataclass and persistence helpers."""
 
+import matplotlib.pyplot as plt
 import configparser
 import json
 import logging

@@ -3,6 +3,7 @@
 Parameter sweep for LIFE detectors
 """
 
+import matplotlib.pyplot as plt
 import argparse
 import logging
 
