@@ -41,6 +41,7 @@ import pandas as pd
 import yaml
 import ipdb
 
+from modules import peek  # noqa: F401  (debug helper, for use at ipdb breakpoints)
 from modules.core import astrophysical
 from modules.core.calculator.extracted_cube import assemble_extracted_spectra_cubes
 
@@ -96,6 +97,7 @@ from modules.viz.time_series import counts_vs_time_products_for_cubes
 # Module-level logger so it's available everywhere in this file
 logger = logging.getLogger(__name__)
 
+from modules import peek  # noqa: F401  (debug helper, for use at ipdb breakpoints)
 
 def _new_run_root_if_generating(
     config: configparser.ConfigParser | dict, output_root: Optional[str]
@@ -424,6 +426,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             plot = plot,
         )
     )
+    ipdb.set_trace()
 
     # pass astrophysical scene through transmission screens
     logger.info("Passing astrophysical flux through transmission screens ...")
@@ -448,6 +451,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         plot = plot,
         keep_sky_cubes = plot,
     )
+    ipdb.set_trace()
     # the screens are no longer needed for this angle; free them before the next
     # stages allocate
     del transmission_screens
@@ -466,6 +470,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          {fyi}flux_all_sources_post_screen_post_aperture_<out>.png,
     #          {fyi}poster_post_aperture_flux_<out>.pdf
     instrument_dep_terms.pass_through_aperture(plot=plot)
+    ipdb.set_trace()
 
     # Pass from aperture to detector
     logger.info("Passing from aperture to detector...")
@@ -479,6 +484,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          each instrument background (dashed) and the total, plus the
     #          band-integrated background fraction of the total)
     instrument_dep_terms.pass_from_aperture_to_detector(plot=plot)
+    ipdb.set_trace()
 
     # disperse astrophysical signals (i.e., update the
     # OutputChannel objects; note that input astrophysical signals should still
@@ -498,12 +504,14 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          {int}astro_ph_sec_pixel_<channel>_angle_<angle>.csv (ph/s/pix
     #          per source + cumulative) and
     #          {fyi}astro_ph_sec_pixel_<channel>_angle_<angle>.pdf
+    ipdb.set_trace()
     instrument_dep_terms.disperse_astro_signals(plot=plot)
 
     # expose 2D detector frames per readout and apply detector effects
     logger.info(
         "Exposing detector to science signal and stamping detector effects to readout frames ..."
         )
+    ipdb.set_trace()
     # ( per channel and readout ([observation] N_int_per_angle): exposes the
     #   detector for t_int_frame (DetectorFrames: source_e, systematics_e,
     #   total_e) and runs each effect; stores channel.readout_frames )
@@ -559,6 +567,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     instrument_dep_terms.write_detector_readouts(
         readouts_file_name, header_cards=header_cards, cutout=True
     )
+    ipdb.set_trace()
 
     # extract counts vs. wavelength from the readouts ([extraction] method:
     # Sharp & Birchall or box sum), and put them on the wavelength solution
@@ -583,6 +592,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          panel per channel: each component + total vs. wavelength, first
     #          readout and DC value, 1-sigma band for S&B)
     instrument_dep_terms.extract_spectra_from_readouts(plot=plot)
+    ipdb.set_trace()
 
     # write condensed information at this transmission screen angle (to avoid
     # mem leak)
@@ -605,6 +615,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         extraction_method=instrument_dep_terms.extraction_method,
         wavel_solution=instrument_dep_terms.wavel_solution,
     )
+    ipdb.set_trace()
 
 
 def run_single_calculation(
@@ -894,6 +905,7 @@ def run_single_calculation(
                         source_name=source_name, plot=plot, system_params=system_params
                     )
                 )
+        ipdb.set_trace()
 
         # put all the objects into the scene
         logger.info("Generating on-sky scene...")
@@ -909,6 +921,7 @@ def run_single_calculation(
         astro_scene_perfect_no_screen = astrophysical_sources.arrange_onsky_scene(
             incident_dict=sources_astroph, plot=plot
         )
+        ipdb.set_trace()
 
         # instantiate instrument effects, OutputChannel objects
         logger.info("Passing astrophysical flux through telescope aperture...")
@@ -940,6 +953,7 @@ def run_single_calculation(
         #          "Wavelength bin <i> dispersion footprint is ... pixels";
         #          plot only, per channel: {fyi}footprint_bool_<channel>.png
         instrument_dep_terms.define_dispersion(plot=plot)
+        ipdb.set_trace()
 
         # make 1 full rotation
         angles_deg = np.linspace(
@@ -977,6 +991,7 @@ def run_single_calculation(
             qe=qe,
             save_dir=output_dir(config, COUNTS_TIME),
         )
+        ipdb.set_trace()
 
         # 2D counts (e-) vs. wavelength and frame/time/angle, per channel and for the
         # chopped signal (a final data product, next to the cubes): FITS always, PNG
