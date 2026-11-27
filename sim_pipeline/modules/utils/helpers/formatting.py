@@ -218,8 +218,8 @@ def format_plot_title(base_title: str, config: ConfigLike) -> str:
     # If 'base_title' is present, underline it; otherwise, just return the context.
     if base_title:
         # Underline the base title with '=' (length matches without ANSI/formatting,
-        # just plain text)
-        underline = "=" * len(base_title)
+        # just plain text); as long as the longest line of a multi-line title
+        underline = "=" * max(len(line) for line in base_title.splitlines())
         return f"{base_title}\n{underline}{separator}{body}"
     return body
 

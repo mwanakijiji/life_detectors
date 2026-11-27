@@ -17,6 +17,7 @@ EXPECTED_NODES = {
     "expose_plus_detector_effects",
     "write_detector_readouts",
     "extract_spectra_from_readouts",
+    "assemble_binned_photoelectron_cubes",
     "assemble_extracted_spectra_cubes",
     "record_info_at_angle_and_qe",
 }
@@ -33,6 +34,7 @@ EXPECTED_EDGES = {
     ("expose_plus_detector_effects", "write_detector_readouts"),
     ("write_detector_readouts", "extract_spectra_from_readouts"),
     ("extract_spectra_from_readouts", "record_info_at_angle_and_qe"),
+    ("record_info_at_angle_and_qe", "assemble_binned_photoelectron_cubes"),
     ("record_info_at_angle_and_qe", "assemble_extracted_spectra_cubes"),
 }
 

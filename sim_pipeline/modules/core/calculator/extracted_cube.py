@@ -19,7 +19,10 @@ from ...utils.helpers.hdf5_io import (
     BIN_WAVEL_CEN_KEY,
     BIN_WAVEL_HI_KEY,
     BIN_WAVEL_LO_KEY,
+    ELECTRONS_KEY,
     ERROR_TOTAL_KEY,
+    EXTRACTED_BINNED_ERROR_KEY,
+    EXTRACTED_BINNED_KEY,
     X_END_KEY,
     X_START_KEY,
     _extracted_group_name,
@@ -27,16 +30,54 @@ from ...utils.helpers.hdf5_io import (
 from ...utils.helpers.keys import (
     canonical_dc_rate,
     canonical_qe,
+    format_binned_photoelectron_cube_name,
     format_extracted_cube_name,
     hdf5_path_matches_qe,
     parse_angle_from_hdf5_path,
 )
+from ...utils.helpers.output_dirs import run_id_from_path
+from ...utils.loader import current_log_files
 from ..instrumental.channels import FITS_CHANNEL_NAMES
 
 logger = logging.getLogger(__name__)
 
 DARK_CURRENT_KEY = "dark_current"
 ERROR_HDU_NAME = "ERROR"
+# provenance header keys: the run (output tree) and the log file(s) written while
+# the cube was made (LOGFILE, LOGFILE2, ...; names only, in <logs dir> and copied to
+# the run directory at the end of the run)
+RUN_ID_KEY = "RUNID"
+LOG_FILE_KEY = "LOGFILE"
+
+
+def provenance_cards(path: str) -> list:
+    """Header cards naming the run that path belongs to and the current log file(s)."""
+    cards = [
+        (
+            RUN_ID_KEY,
+            run_id_from_path(path) or "unknown",
+            "Run (output directory run_<YYYYMMDDHHMMSS>)",
+        )
+    ]
+    log_files = current_log_files() or ["unknown"]
+    for i, log_file in enumerate(log_files):
+        key = LOG_FILE_KEY if i == 0 else f"{LOG_FILE_KEY}{i + 1}"
+        cards.append((key, os.path.basename(log_file), "Log file of this run"))
+    return cards
+
+
+def read_provenance(header: fits.Header, file_name: str) -> dict:
+    """{"run_id", "log_files"} from a header written with provenance_cards (for older
+    files: the run ID from the file's path, and no log files)."""
+    log_files = [
+        str(header[key])
+        for key in [LOG_FILE_KEY] + [f"{LOG_FILE_KEY}{i}" for i in range(2, 100)]
+        if key in header
+    ]
+    return {
+        "run_id": str(header.get(RUN_ID_KEY) or run_id_from_path(file_name) or "unknown"),
+        "log_files": log_files,
+    }
 
 
 @pipeline_stage(depends_on=("record_info_at_angle_and_qe",))
@@ -221,6 +262,8 @@ def assemble_extracted_spectra_cubes(
             header[f"CHAN{i_ch}"] = FITS_CHANNEL_NAMES[ch_name]
         for i_comp, comp in enumerate(components_dc):
             header[f"COMP{i_comp}"] = comp
+        for key, value, comment in provenance_cards(save_dir):
+            header[key] = (value, comment)
 
         hdus = [primary]
         for comp, data in components_dc.items():
@@ -268,6 +311,7 @@ def read_extracted_cube(file_name: str) -> dict:
         angle_deg, angle_index, readout_index   (n_readouts_total,)
         gain (e-/ADU), t_frame_s, qe, dc (e-/pix/s), n_angles, n_readouts_per_angle,
         extraction_method, file_name
+        run_id               run directory name (RUNID), log_files  log file names
     """
     with fits.open(file_name) as hdul:
         header = hdul[0].header
@@ -311,4 +355,234 @@ def read_extracted_cube(file_name: str) -> dict:
             "n_readouts_per_angle": int(header["NREADANG"]),
             "extraction_method": str(header.get("EXTRACT", "unknown")),
             "file_name": str(file_name),
+            **read_provenance(header, file_name),
+        }
+
+
+@pipeline_stage(depends_on=("record_info_at_angle_and_qe",))
+def assemble_binned_photoelectron_cubes(
+    read_dir: str, qe: float, save_dir: str
+) -> List[str]:
+    """
+    Build one FITS cube of photoelectron counts, (wavelength, time, channel), per
+    (QE, DC) from the BINNED extracted spectra in the angle HDF5 files (each channel's
+    true-readout spectrum rebinned into the wavelength solution's bins, in electrons:
+    <channel>/__electrons/__extracted_binned_adu), reading one angle file at a time.
+
+    Time axis: one sample per readout, angles sorted, frames back to back (no dead
+    time), so readout i spans [i * t_frame, (i + 1) * t_frame).
+
+    Each file ``binned_photoelectron_cube_qe_{qe}_dc_{dc}.fits`` holds:
+        PRIMARY      photoelectrons per bin per frame, numpy shape (n_bins, n_times,
+                     n_channels), e-; NaN in bins not fully covered by detector columns
+        ERROR        1-sigma on PRIMARY, same shape, e- (Sharp & Birchall only; includes
+                     dark-current noise for this DC)
+        WAVELENGTH   table, one row per bin: lower_edge, center, upper_edge (um), and
+                     x_start_pix, x_end_pix (pix) if recorded
+        TIME         table, one row per readout: time_start_s, time_mid_s (s),
+                     angle_deg, angle_index, readout_index
+
+    The counts are from the noiseless true readout (all astrophysical and instrumental
+    contributions), so they do not depend on DC and contain no dark current; only
+    ERROR changes with DC.
+
+    Returns: the written file paths.
+    """
+    group_name = _extracted_group_name(qe)
+    hdf5_files = [
+        f
+        for f in glob.glob(os.path.join(read_dir, "angle_*.hdf5"))
+        if hdf5_path_matches_qe(f, qe)
+    ]
+    hdf5_files = sorted(hdf5_files, key=parse_angle_from_hdf5_path)
+    if not hdf5_files:
+        logger.warning(
+            "No angle HDF5 files for QE %s in %s; no binned photoelectron cubes written",
+            qe,
+            read_dir,
+        )
+        return []
+
+    # layout and bins from the first file
+    with h5py.File(hdf5_files[0], "r") as handle:
+        group = handle[group_name]
+        channels = [k for k in group if isinstance(group[k], h5py.Group)]
+        e_group = group[channels[0]][ELECTRONS_KEY]
+        if EXTRACTED_BINNED_KEY not in e_group:
+            raise KeyError(
+                f"{hdf5_files[0]}: no binned extracted spectrum "
+                f"({channels[0]}/{ELECTRONS_KEY}/{EXTRACTED_BINNED_KEY})"
+            )
+        has_error = EXTRACTED_BINNED_ERROR_KEY in e_group
+        dc_rates = np.asarray(group["dc_rates"])
+        extraction_method = str(group.attrs.get("extraction_method", "unknown"))
+        n_read = int(group.attrs["n_readouts"])
+        t_frame_s = float(group.attrs["t_frame_s"])
+        bins_table = {
+            "lower_edge": np.asarray(group[BIN_WAVEL_LO_KEY]),
+            "center": np.asarray(group[BIN_WAVEL_CEN_KEY]),
+            "upper_edge": np.asarray(group[BIN_WAVEL_HI_KEY]),
+        }
+        if X_START_KEY in group and X_END_KEY in group:
+            bins_table["x_start_pix"] = np.asarray(group[X_START_KEY])
+            bins_table["x_end_pix"] = np.asarray(group[X_END_KEY])
+    n_bins = len(bins_table["center"])
+    n_times = len(hdf5_files) * n_read
+
+    # (n_dc, n_bins, n_times, n_channels)
+    cube_shape = (len(dc_rates), n_bins, n_times, len(channels))
+    counts_e = np.zeros(cube_shape)
+    error_e = np.zeros(cube_shape) if has_error else None
+    angle_deg = np.zeros(n_times)
+    angle_index = np.zeros(n_times, dtype=int)
+    readout_index = np.zeros(n_times, dtype=int)
+
+    for i_angle, hdf5_file in enumerate(hdf5_files):
+        sl = slice(i_angle * n_read, (i_angle + 1) * n_read)
+        with h5py.File(hdf5_file, "r") as handle:
+            group = handle[group_name]
+            if int(group.attrs["n_readouts"]) != n_read:
+                raise ValueError(
+                    f"{hdf5_file} has {group.attrs['n_readouts']} readouts per angle, "
+                    f"expected {n_read}"
+                )
+            for i_ch, ch_name in enumerate(channels):
+                e_group = group[ch_name][ELECTRONS_KEY]
+                # stored (n_dc, n_readouts, n_bins) -> cube (n_dc, n_bins, n_readouts)
+                counts_e[:, :, sl, i_ch] = np.swapaxes(
+                    np.asarray(e_group[EXTRACTED_BINNED_KEY]), 1, 2
+                )
+                if has_error:
+                    error_e[:, :, sl, i_ch] = np.swapaxes(
+                        np.asarray(e_group[EXTRACTED_BINNED_ERROR_KEY]), 1, 2
+                    )
+            angle_deg[sl] = float(group.attrs["angle_deg"])
+        angle_index[sl] = i_angle
+        readout_index[sl] = np.arange(n_read)
+
+    # frames back to back
+    time_start_s = np.arange(n_times) * t_frame_s
+    time_mid_s = time_start_s + 0.5 * t_frame_s
+
+    wavelength_hdu = fits.BinTableHDU(
+        Table(
+            bins_table,
+            units={key: ("pix" if key.startswith("x_") else "um") for key in bins_table},
+        ),
+        name="WAVELENGTH",
+    )
+    wavelength_hdu.header["COMMENT"] = (
+        "One row per wavelength bin (the cube's wavelength axis)"
+    )
+    time_hdu = fits.BinTableHDU(
+        Table(
+            {
+                "time_start_s": time_start_s,
+                "time_mid_s": time_mid_s,
+                "angle_deg": angle_deg,
+                "angle_index": angle_index,
+                "readout_index": readout_index,
+            },
+            units={"time_start_s": "s", "time_mid_s": "s", "angle_deg": "deg"},
+        ),
+        name="TIME",
+    )
+    time_hdu.header["COMMENT"] = (
+        "One row per readout (the cube's time axis); frames back to back, no dead time"
+    )
+
+    written = []
+    for i_dc, dc_rate in enumerate(dc_rates):
+        dc_rate = canonical_dc_rate(dc_rate)
+        primary = fits.PrimaryHDU(data=np.ascontiguousarray(counts_e[i_dc]))
+        header = primary.header
+        header["BUNIT"] = "electron"
+        header["QE"] = (canonical_qe(qe), "Quantum efficiency")
+        header["DC"] = (dc_rate, "Dark current [e-/pix/s] (ERROR only)")
+        header["TFRAME"] = (t_frame_s, "Integration time of one frame [s]")
+        header["EXTRACT"] = (extraction_method, "Spectral extraction method")
+        header["NREADANG"] = (n_read, "Readouts per angle")
+        header["NANGLES"] = (len(hdf5_files), "Number of angles")
+        header["NBINS"] = (n_bins, "Number of wavelength bins")
+        header["AXISWAVE"] = (3, "FITS axis: wavelength bin (numpy axis 0)")
+        header["AXISTIME"] = (2, "FITS axis: time = readout (numpy axis 1)")
+        header["AXISCHAN"] = (1, "FITS axis: channel (numpy axis 2)")
+        for i_ch, ch_name in enumerate(channels):
+            header[f"CHAN{i_ch}"] = FITS_CHANNEL_NAMES[ch_name]
+        header["COMMENT"] = (
+            "Photoelectrons per wavelength bin per frame: each channel's spectrum "
+            "extracted from its true readout (noiseless), rebinned into the "
+            "wavelength solution's bins"
+        )
+        header["COMMENT"] = "No dark current and no noise in the counts"
+        for key, value, comment in provenance_cards(save_dir):
+            header[key] = (value, comment)
+
+        hdus = [primary]
+        if has_error:
+            hdu = fits.ImageHDU(
+                data=np.ascontiguousarray(error_e[i_dc]), name=ERROR_HDU_NAME
+            )
+            hdu.header["BUNIT"] = "electron"
+            hdu.header["COMMENT"] = "1-sigma uncertainty on PRIMARY (modelled)"
+            hdus.append(hdu)
+        hdus += [wavelength_hdu.copy(), time_hdu.copy()]
+
+        file_name = os.path.join(
+            save_dir, format_binned_photoelectron_cube_name(qe, dc_rate)
+        )
+        fits.HDUList(hdus).writeto(file_name, overwrite=True)
+        written.append(file_name)
+        logger.info(
+            "Wrote binned photoelectron cube %s, shape (wavelength, time, channel) = "
+            "%s",
+            file_name,
+            counts_e[i_dc].shape,
+        )
+    return written
+
+
+def read_binned_photoelectron_cube(file_name: str) -> dict:
+    """
+    Read a ``binned_photoelectron_cube_qe_*_dc_*.fits`` file back into arrays.
+
+    Returns a dict with:
+        counts_e             (n_bins, n_times, n_channels) photoelectrons per frame
+        error_e              same shape, or None (no ERROR HDU)
+        channels             FITS channel names in axis-2 order (e.g. "CH1BR")
+        wavel_lo, wavel_cen, wavel_hi   (n_bins,) um
+        time_start_s, time_mid_s, angle_deg, angle_index, readout_index  (n_times,)
+        t_frame_s, qe, dc (e-/pix/s), n_angles, n_readouts_per_angle,
+        extraction_method, file_name
+        run_id               run directory name (RUNID), log_files  log file names
+    """
+    with fits.open(file_name) as hdul:
+        header = hdul[0].header
+        n_chan = sum(1 for key in header if key.startswith("CHAN"))
+        wavelength = hdul["WAVELENGTH"].data
+        times = hdul["TIME"].data
+        return {
+            "counts_e": np.asarray(hdul[0].data, dtype=float),
+            "error_e": (
+                np.asarray(hdul[ERROR_HDU_NAME].data, dtype=float)
+                if ERROR_HDU_NAME in hdul
+                else None
+            ),
+            "channels": [header[f"CHAN{i}"] for i in range(n_chan)],
+            "wavel_lo": np.asarray(wavelength["lower_edge"], dtype=float),
+            "wavel_cen": np.asarray(wavelength["center"], dtype=float),
+            "wavel_hi": np.asarray(wavelength["upper_edge"], dtype=float),
+            "time_start_s": np.asarray(times["time_start_s"], dtype=float),
+            "time_mid_s": np.asarray(times["time_mid_s"], dtype=float),
+            "angle_deg": np.asarray(times["angle_deg"], dtype=float),
+            "angle_index": np.asarray(times["angle_index"], dtype=int),
+            "readout_index": np.asarray(times["readout_index"], dtype=int),
+            "t_frame_s": float(header["TFRAME"]),
+            "qe": float(header["QE"]),
+            "dc": float(header["DC"]),
+            "n_angles": int(header["NANGLES"]),
+            "n_readouts_per_angle": int(header["NREADANG"]),
+            "extraction_method": str(header.get("EXTRACT", "unknown")),
+            "file_name": str(file_name),
+            **read_provenance(header, file_name),
         }

@@ -186,6 +186,16 @@ def ensure_logging(tag: Optional[str] = None) -> Optional[str]:
     return log_file
 
 
+def current_log_files() -> List[str]:
+    """Absolute paths of the log files the root logger is writing right now (empty if
+    it writes to none)."""
+    return [
+        os.path.abspath(handler.baseFilename)
+        for handler in logging.getLogger().handlers
+        if writes_to_log_file(handler)
+    ]
+
+
 def copy_log_files_to(target_dir: str) -> List[str]:
     """
     Copy every log file the root logger is writing (flushed first) into target_dir;

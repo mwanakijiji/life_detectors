@@ -10,9 +10,11 @@ from typing import List, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
+from matplotlib.colors import LogNorm
 from matplotlib.ticker import NullFormatter
 
 from ..utils.helpers.formatting import format_astro_source_label, format_plot_title
+from ..utils.helpers.output_dirs import run_id_from_path
 from ..utils.types import ConfigLike
 
 logger = logging.getLogger(__name__)
@@ -21,6 +23,11 @@ X_AXIS_CHOICES = ("frame", "time", "angle")
 CHOP_PLUS, CHOP_MINUS = "CH3DK", "CH4DK"
 # below this |chop| / |CH3DK|, the chopped panel is flagged as cancellation residue
 CHOP_RESIDUE_RATIO = 1e-9
+# the per-channel panels' log colour scale spans at most this many decades below the peak
+LOG_COLOR_DECADES = 6
+# default wavelength range (um) of the counts-vs-time plots (overridden by [plotting]
+# counts_vs_time_wavel_min_um / counts_vs_time_wavel_max_um)
+COUNTS_VS_TIME_WAVEL_RANGE_UM = (4.0, 18.5)
 
 
 def _x_edges_and_label(cube: dict, x_axis: str) -> tuple[np.ndarray, str]:
@@ -62,6 +69,56 @@ def _chop_ratio(chopped: np.ndarray, reference: np.ndarray) -> float:
     if ref == 0.0:
         return float("inf") if np.nanmax(np.abs(chopped)) > 0 else 0.0
     return float(np.nanmax(np.abs(chopped)) / ref)
+
+
+def _wavel_plot_range(config: ConfigLike | None) -> tuple[float, float]:
+    """(min, max) wavelength (um) shown in the counts-vs-time plots: [plotting]
+    counts_vs_time_wavel_min_um / _max_um, else COUNTS_VS_TIME_WAVEL_RANGE_UM."""
+    wavel_min, wavel_max = COUNTS_VS_TIME_WAVEL_RANGE_UM
+    # ConfigParser or a plain {section: {key: value}} dict
+    plotting = config["plotting"] if config is not None and "plotting" in config else {}
+    wavel_min = float(plotting.get("counts_vs_time_wavel_min_um", wavel_min))
+    wavel_max = float(plotting.get("counts_vs_time_wavel_max_um", wavel_max))
+    if not wavel_max > wavel_min > 0:
+        raise ValueError(
+            f"counts-vs-time wavelength range must satisfy 0 < min < max; got "
+            f"{wavel_min} .. {wavel_max} um"
+        )
+    return float(wavel_min), float(wavel_max)
+
+
+def _crop_wavelengths(cube: dict, wavel_min: float, wavel_max: float) -> dict:
+    """A shallow copy of the cube keeping only the wavelength rows (columns) that
+    overlap [wavel_min, wavel_max] um; the whole cube if none do (with a warning)."""
+    keep = (cube["wavel_hi"] > wavel_min) & (cube["wavel_lo"] < wavel_max)
+    if not np.any(keep):
+        logger.warning(
+            "No extracted wavelengths in %.2f .. %.2f um (data span %.2f .. %.2f um); "
+            "plotting the full range",
+            wavel_min,
+            wavel_max,
+            float(np.min(cube["wavel_lo"])),
+            float(np.max(cube["wavel_hi"])),
+        )
+        return cube
+    cropped = dict(cube)
+    for key in ("wavel_lo", "wavel_cen", "wavel_hi", "total_adu"):
+        cropped[key] = cube[key][keep]
+    cropped["components_adu"] = {
+        comp: data[keep] for comp, data in cube["components_adu"].items()
+    }
+    return cropped
+
+
+def _run_id(cube: dict) -> str:
+    """The cube's run ID (from its header, else from its path)."""
+    return cube.get("run_id") or run_id_from_path(cube["file_name"]) or "unknown"
+
+
+def _provenance_line(cube: dict) -> str:
+    """'run: run_<stamp>; log: <file>[, <file>]' for plot titles."""
+    logs = ", ".join(cube.get("log_files") or ["unknown"])
+    return f"run: {_run_id(cube)}; log: {logs}"
 
 
 def _panels(
@@ -117,44 +174,81 @@ def plot_counts_vs_time(
         x_axis: "frame", "time" or "angle"
         config: for the plot-title context (optional)
 
-    Channels use a 1-99 percentile color range; the chopped panel a range symmetric
-    about zero, and a text box with max|chop| / mean|CH3DK| (flagged as cancellation
-    residue when below CHOP_RESIDUE_RATIO). Darker = more counts (gray_r).
+    Channels use a log color scale (at most LOG_COLOR_DECADES below the peak; values
+    <= 0 blank), since the counts span decades in wavelength; the chopped panel a
+    linear range symmetric about zero, and a text box with max|chop| / mean|CH3DK|
+    (flagged as cancellation residue when below CHOP_RESIDUE_RATIO). Panels that are
+    zero everywhere are labelled "all zero". Darker = more counts (gray_r).
+
+    Only wavelengths in [plotting] counts_vs_time_wavel_min_um ..
+    counts_vs_time_wavel_max_um (default COUNTS_VS_TIME_WAVEL_RANGE_UM) are shown, and
+    the colour scales and the chop note are computed from that range only.
     """
+    wavel_min, wavel_max = _wavel_plot_range(config)
+    cube = _crop_wavelengths(cube, wavel_min, wavel_max)
     comp_label, panels, chop_note = _panels(cube, component)
 
     x_edges, x_label = _x_edges_and_label(cube, x_axis)
     y_edges = np.append(cube["wavel_lo"], cube["wavel_hi"][-1])
-    y_ticks = np.geomspace(y_edges[0], y_edges[-1], 5)
+    # the axis spans the requested range (clipped to the data's wavelengths)
+    y_lo = max(wavel_min, float(y_edges.min()))
+    y_hi = min(wavel_max, float(y_edges.max()))
+    y_ticks = np.geomspace(y_lo, y_hi, 5)
 
     fig, axes = plt.subplots(
         len(panels), 1, figsize=(14, 2.8 * len(panels)), sharex=True, squeeze=False
     )
     for ax, (title, image, symmetric) in zip(axes[:, 0], panels):
-        vmin, vmax = _color_limits(image, symmetric)
-        mesh = ax.pcolormesh(
-            x_edges,
-            y_edges,
-            image,
-            cmap="gray_r",
-            vmin=vmin,
-            vmax=vmax,
-            shading="flat",
-        )
-        cbar = fig.colorbar(mesh, ax=ax, pad=0.01)
+        finite = image[np.isfinite(image)]
+        all_zero = finite.size == 0 or not np.any(finite != 0)
+        positive = finite[finite > 0]
+        if symmetric or all_zero or positive.size == 0:
+            # chopped panel (signed), or nothing positive to put on a log scale
+            vmin, vmax = _color_limits(image, symmetric)
+            mesh = ax.pcolormesh(
+                x_edges, y_edges, image, cmap="gray_r", vmin=vmin, vmax=vmax,
+                shading="flat",
+            )
+            cbar = fig.colorbar(mesh, ax=ax, pad=0.01)
+            cbar.formatter.set_powerlimits((-2, 3))
+            cbar.update_ticks()
+        else:
+            # log scale: the spectrum spans decades in wavelength; at most
+            # LOG_COLOR_DECADES below the peak, values <= 0 blank
+            mesh = ax.pcolormesh(
+                x_edges,
+                y_edges,
+                np.where(image > 0, image, np.nan),
+                cmap="gray_r",
+                norm=LogNorm(
+                    vmin=max(positive.min(), positive.max() * 10.0**-LOG_COLOR_DECADES),
+                    vmax=positive.max(),
+                ),
+                shading="flat",
+            )
+            cbar = fig.colorbar(mesh, ax=ax, pad=0.01)
         cbar.set_label(r"Counts (e$^-$)")
-        cbar.formatter.set_powerlimits((-2, 3))
-        cbar.update_ticks()
+        if all_zero:
+            ax.text(
+                0.5,
+                0.5,
+                "all zero (component disabled, placeholder, or DC = 0)",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                fontsize=11,
+                bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "0.5"},
+            )
 
         # geometric bins look even on a log axis; short wavelengths at the top
         ax.set_yscale("log")
-        ax.set_ylim(y_edges[-1], y_edges[0])
+        ax.set_ylim(y_hi, y_lo)
         ax.set_yticks(y_ticks)
         ax.set_yticklabels([f"{t:.1f}" for t in y_ticks])
         ax.yaxis.set_minor_formatter(NullFormatter())
         ax.set_ylabel(r"Wavelength ($\mu$m)")
         ax.set_title(title, fontsize=12, loc="left")
-        if symmetric and chop_note is not None:
+        if symmetric and chop_note is not None and not all_zero:
             ax.text(
                 0.99,
                 0.04,
@@ -170,7 +264,7 @@ def plot_counts_vs_time(
     base_title = (
         f"Extracted counts vs. wavelength and {x_axis}: {comp_label}; "
         f"QE = {cube['qe']:.2f}, DC = {cube['dc']:g} e-/pix/s, "
-        f"{cube['extraction_method']}"
+        f"{cube['extraction_method']}\n{_provenance_line(cube)}"
     )
     fig.suptitle(
         format_plot_title(base_title, config) if config is not None else base_title,
@@ -209,7 +303,9 @@ def write_counts_vs_time_fits(
 
     HDUs:
         PRIMARY      no data; header with QE, DC, GAIN, TFRAME, EXTRACT, COMPONT,
-                     XAXIS, SOURCE (the cube file) and PANEL<i> = panel EXTNAMEs
+                     XAXIS, SOURCE (the cube file), RUNID (run directory), LOGFILE
+                     (log file name(s): LOGFILE, LOGFILE2, ...) and PANEL<i> = panel
+                     EXTNAMEs
         <channel>    one image per channel (e.g. CH1BR), shape (n_bins,
                      n_readouts_total) = (NAXIS2 wavelength, NAXIS1 readout), e-
         CHOPPED      CH3DK - CH4DK (if both exist), with CHOPRAT = max|chop| /
@@ -235,6 +331,10 @@ def write_counts_vs_time_fits(
     header["XAXIS"] = (x_axis, x_label)
     header["BUNIT"] = "electron"
     header["SOURCE"] = os.path.basename(cube["file_name"])
+    header["RUNID"] = (_run_id(cube), "Run (output directory run_<YYYYMMDDHHMMSS>)")
+    for i, log_file in enumerate(cube.get("log_files") or ["unknown"]):
+        key = "LOGFILE" if i == 0 else f"LOGFILE{i + 1}"
+        header[key] = (log_file, "Log file of the run that made the cube")
 
     hdus: list = [primary]
     for i_panel, (title, image, _symmetric) in enumerate(panels):
@@ -332,3 +432,88 @@ def plot_counts_vs_time_for_cubes(
     return counts_vs_time_products_for_cubes(
         cube_files, x_axis=x_axis, config=config, write_fits=False, plot=True
     )
+
+
+def plot_binned_photoelectron_cube(
+    cube: dict,
+    out_path: str,
+    config: ConfigLike | None = None,
+) -> None:
+    """
+    FYI plot of a binned photoelectron cube (wavelength, time, channel): one 2D panel
+    per channel, colour = photoelectrons per bin per frame (log scale), y = wavelength
+    (um, log, short wavelengths at the top), x = time (s, frames back to back).
+
+    Args:
+        cube: output of extracted_cube.read_binned_photoelectron_cube
+        out_path: .png path
+        config: for the plot-title context (optional)
+
+    Each panel has its own colour range (at most 6 decades below its peak); bins not
+    fully covered by detector columns (NaN) and counts <= 0 are blank.
+    """
+    from matplotlib.colors import LogNorm
+
+    counts_e = cube["counts_e"]  # (n_bins, n_times, n_channels)
+    channels = list(cube["channels"])
+    x_edges = np.append(cube["time_start_s"], cube["time_start_s"][-1] + cube["t_frame_s"])
+    y_edges = np.append(cube["wavel_lo"], cube["wavel_hi"][-1])
+    y_ticks = np.geomspace(y_edges[0], y_edges[-1], 5)
+
+    n_cols = 2
+    n_rows = max(int(np.ceil(len(channels) / n_cols)), 1)
+    fig, axes = plt.subplots(
+        n_rows, n_cols, figsize=(16, 4.0 * n_rows + 1.0), squeeze=False
+    )
+    for i_ch, (ax, name) in enumerate(zip(axes.ravel(), channels)):
+        image = counts_e[:, :, i_ch]
+        positive = image[np.isfinite(image) & (image > 0)]
+        norm = (
+            LogNorm(vmin=max(positive.min(), positive.max() * 1e-6), vmax=positive.max())
+            if positive.size
+            else None
+        )
+        mesh = ax.pcolormesh(
+            x_edges,
+            y_edges,
+            np.where(np.isfinite(image) & (image > 0), image, np.nan),
+            cmap="magma",
+            norm=norm,
+            shading="flat",
+        )
+        cbar = fig.colorbar(mesh, ax=ax, pad=0.01)
+        cbar.set_label(r"e$^-$ / bin / frame")
+
+        # short wavelengths at the top
+        ax.set_yscale("log")
+        ax.set_ylim(y_edges[-1], y_edges[0])
+        ax.set_yticks(y_ticks)
+        ax.set_yticklabels([f"{t:.1f}" for t in y_ticks])
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.set_ylabel(r"Wavelength ($\mu$m)")
+        ax.set_xlabel("Time (s; frames back to back)")
+        ax.set_title(
+            f"{name}: total {np.nansum(image):.4g} e- over {image.shape[1]} frames",
+            fontsize=11,
+            loc="left",
+        )
+    for ax in axes.ravel()[len(channels) :]:
+        ax.set_visible(False)
+
+    base_title = (
+        f"Binned photoelectron cube (wavelength, time, channel): {len(cube['wavel_cen'])} "
+        f"bins x {counts_e.shape[1]} frames ({cube['n_angles']} angles x "
+        f"{cube['n_readouts_per_angle']} readouts); QE = {cube['qe']:.2f}; "
+        f"{cube['extraction_method']}; no noise, no dark current"
+    )
+    fig.suptitle(
+        format_plot_title(base_title, config) if config is not None else base_title,
+        fontsize=11,
+        family="monospace",
+        x=0.02,
+        ha="left",
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, bbox_inches="tight", dpi=150)
+    plt.close(fig)
+    logger.info("Saved plot of the binned photoelectron cube to %s", out_path)

@@ -106,6 +106,7 @@ class Detector:
         )
 
         self.footprint_cube: np.ndarray | None = None
+        self._wavel_map_um: np.ndarray | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -120,6 +121,27 @@ class Detector:
                 f"detector {self.shape}"
             )
         self.footprint_cube = footprint_cube
+        self._wavel_map_um = None  # recomputed from the new footprint on request
+
+    def wavelength_map(self, bin_centers: u.Quantity | np.ndarray) -> np.ndarray:
+        """
+        (n_pix_y, n_pix_x) wavelength of each pixel in um: the footprint-weighted mean
+        of the bin centres, sum_b lambda_b F_b / sum_b F_b. NaN off the footprint.
+        Cached until the footprint changes.
+        """
+        self._require_footprint()
+        if getattr(self, "_wavel_map_um", None) is None:
+            wavel_um = np.asarray(
+                bin_centers.to_value(u.um)
+                if hasattr(bin_centers, "to_value")
+                else bin_centers,
+                dtype=float,
+            )
+            weight = self.footprint_image()
+            weighted = np.tensordot(wavel_um, self.footprint_cube, axes=(0, 0))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                self._wavel_map_um = np.where(weight > 0, weighted / weight, np.nan)
+        return self._wavel_map_um
 
     def footprint_image(self) -> np.ndarray:
         """Footprint summed over wavelength bins, as a 2D (n_pix_y, n_pix_x) image."""

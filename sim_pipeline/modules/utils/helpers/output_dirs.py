@@ -67,6 +67,20 @@ def make_run_root(base_dir: str, now: Optional[datetime] = None) -> str:
     return candidate + os.sep
 
 
+def run_id_from_path(path: str) -> Optional[str]:
+    """The run ID (e.g. 'run_20261127112954') of the nearest enclosing run directory
+    of path, or None if path is not inside one."""
+    path = os.path.abspath(os.path.expanduser(str(path)))
+    while True:
+        name = os.path.basename(path)
+        if name.startswith(RUN_DIR_PREFIX):
+            return name
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
 def _root_from_config(config: ConfigLike) -> str:
     root = str(config["dirs"]["save_s2n_data_unique_dir"])
     return root if root.endswith(("/", os.sep)) else root + os.sep

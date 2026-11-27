@@ -89,6 +89,14 @@ def format_extracted_cube_name(qe: float, dc_rate: float) -> str:
     )
 
 
+def format_binned_photoelectron_cube_name(qe: float, dc_rate: float) -> str:
+    """Return ``binned_photoelectron_cube_qe_{qe}_dc_{dc}.fits`` for one (QE, DC)."""
+    return (
+        f"binned_photoelectron_cube_qe_{canonical_qe(qe):04.2f}"
+        f"_dc_{canonical_dc_rate(dc_rate):06.3f}.fits"
+    )
+
+
 def parse_angle_from_hdf5_path(path: Union[str, Path]) -> float:
     """Parse the angle embedded in an ``angle_*.hdf5`` filename."""
     stem = Path(path).stem

@@ -228,13 +228,15 @@ class InstrumentDepTerms:
             plot=plot,
         )
 
-    def expose_plus_detector_effects(self) -> None:
-        """Stage: expose each readout and apply the enabled detector effects."""
+    def expose_plus_detector_effects(self, angle_index: int = 0) -> None:
+        """Stage: expose each readout and apply the enabled detector effects
+        (angle_index sets the frames' time stamps and the effects' random streams)."""
         effects.expose_plus_detector_effects(
             self.output_channels,
             self.detector_effects,
             t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
             n_readouts=int(self.config["observation"]["N_int_per_angle"]),
+            angle_index=angle_index,
         )
 
     def write_detector_readouts(

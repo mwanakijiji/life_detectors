@@ -1,5 +1,11 @@
 # Aperture array layout (positions in meters, instrument frame)
 # Code stacks positions as pos_vec_m = [y_m, x_m] per aperture (y first, x second).
+#
+# Double-Bracewell X-array:
+#   nulling baseline  b_n = 9.9 m   along x: the two apertures of each nulling pair
+#                                   (180 deg apart in the dark outputs)
+#   imaging baseline  b_i = 59.4 m  along y: between the two nulling pairs
+#   b_i / b_n = 6
 
 schema_version: 1
 units:
@@ -9,27 +15,43 @@ reference:
   origin: array_center   # describe your frame in code/docs
   # x: e.g. along dispersion; y: e.g. cross-dispersion
 
+# which aperture pairs form which baseline; checked against the positions and the
+# dark outputs' phases when the file is read (a mismatch is an error)
+baselines:
+  nulling:
+    length_m: 9.9
+    pairs: [[aperture_00, aperture_01], [aperture_02, aperture_03]]
+  imaging:
+    length_m: 59.4
+    pairs: [[aperture_00, aperture_02], [aperture_01, aperture_03]]
+  imaging_to_nulling_ratio: 6
+# baselines variables:
+# nulling / imaging: length_m: the baseline length (m); pairs: [aperture name, aperture
+#   name] pairs separated by that baseline. Nulling pairs must be 180 deg apart in every
+#   output named *dark*
+# imaging_to_nulling_ratio: b_i / b_n (must equal imaging length_m / nulling length_m)
+
 
 apertures:
   - name: aperture_00
     amplitude: 1.0
-    x_m: -7.2
-    y_m: 2.4
+    x_m: -4.95
+    y_m: 29.7
 
   - name: aperture_01
     amplitude: 1.0
-    x_m: 7.2
-    y_m: 2.4
+    x_m: 4.95
+    y_m: 29.7
 
   - name: aperture_02
     amplitude: 1.0
-    x_m: -7.2
-    y_m: -2.4
+    x_m: -4.95
+    y_m: -29.7
 
   - name: aperture_03
     amplitude: 1.0
-    x_m: 7.2
-    y_m: -2.4
+    x_m: 4.95
+    y_m: -29.7
 # apertures variables:
 # amplitude: amplitude of the aperture
 # phi_dc_deg: phase offset of the aperture (in degrees, since pi is hard to set in a yaml file)

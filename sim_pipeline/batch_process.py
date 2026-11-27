@@ -44,7 +44,11 @@ import ipdb
 
 from modules import peek, peek_fits, show  # noqa: F401  (debug helpers, for ipdb)
 from modules.core import astrophysical
-from modules.core.calculator.extracted_cube import assemble_extracted_spectra_cubes
+from modules.core.calculator.extracted_cube import (
+    assemble_binned_photoelectron_cubes,
+    assemble_extracted_spectra_cubes,
+    read_binned_photoelectron_cube,
+)
 
 # S/N is disabled for now; kept importable (tests patch it) until it is rebuilt
 # pylint: disable-next=unused-import
@@ -52,6 +56,7 @@ from modules.core.calculator.snr_from_hdf5 import (  # noqa: F401
     calculate_s2n_post_rotation,
 )
 from modules.core.instrumental.channels import FITS_CHANNEL_NAMES
+from modules.core.instrumental.effects import reset_each_angle_from_config
 from modules.core.instrumental.pipeline import InstrumentDepTerms
 from modules.core.instrumental.transmission import _FIELD_CHUNK_ELEMENTS
 from modules.core.planet_spectrum_provider import (
@@ -73,6 +78,7 @@ from modules.utils.helpers.config_ops import (
 )
 from modules.utils.helpers.formatting import ensure_plot_title_context
 from modules.utils.helpers.wavelengths import incident_cube_wavelengths
+from modules.utils.helpers.aperture_array import check_baselines
 from modules.utils.helpers.hdf5_io import record_info_at_angle_and_qe
 from modules.utils.helpers.keys import (
     format_angle_qe_fits_readouts_name,
@@ -84,6 +90,7 @@ from modules.utils.helpers.output_dirs import (
     INTERMEDIATE,
     OUTPUT_SUBDIRS,
     assert_no_previous_outputs,
+    fyi_plot_path,
     make_run_root,
     output_dir,
     with_timestamp_prefix,
@@ -94,7 +101,10 @@ from modules.utils.helpers.spectra import (
     merge_psg_spectra_to_planet_population,
 )
 from modules.viz.spectra import plot_planet_population_sample
-from modules.viz.time_series import counts_vs_time_products_for_cubes
+from modules.viz.time_series import (
+    counts_vs_time_products_for_cubes,
+    plot_binned_photoelectron_cube,
+)
 
 # Module-level logger so it's available everywhere in this file
 logger = logging.getLogger(__name__)
@@ -303,8 +313,20 @@ def _run_angles(ctx: _AngleRunContext, angles_deg: np.ndarray) -> None:
     [compute] n_cpus = 1, else on a pool of n_cpus worker processes (each angle
     writes its own files, so the order does not matter). A failure in any angle is
     raised here, after the pending angles are cancelled.
+
+    With [detector_systematics] reset_each_angle = False the angles always run
+    serially, so detector-effect state (e.g. persistence) carries from one angle
+    into the next.
     """
     n_workers = min(_n_cpus_from_config(ctx.config), len(angles_deg))
+    if n_workers > 1 and not reset_each_angle_from_config(ctx.config):
+        logger.warning(
+            "[detector_systematics] reset_each_angle = False: running the %d angles "
+            "serially (not on %d workers) so detector-effect state carries over",
+            len(angles_deg),
+            n_workers,
+        )
+        n_workers = 1
     if n_workers <= 1:
         for i_angle, angle_deg in enumerate(angles_deg):
             _process_one_angle(ctx, i_angle, angle_deg)
@@ -397,8 +419,10 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     instrument_dep_terms.subsidiary_spectra_adu = {}
     instrument_dep_terms.extracted_spectra_adu = {}
     for effect in instrument_dep_terms.detector_effects:
-        # ( clears per-angle effect state, e.g. persistence; nothing written )
-        effect.reset()
+        # ( starts the angle: clears effect state, e.g. persistence history, unless
+        #   [detector_systematics] reset_each_angle = False; re-seeds the effect's
+        #   random streams for this angle; nothing written )
+        effect.begin_angle(i_angle)
 
     # generate the transmission screens specific to this angle (one per output)
     logger.info("Generating transmission screens ... ")
@@ -434,7 +458,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             plot = plot,
         )
     )
-    ipdb.set_trace()
 
     # pass astrophysical scene through transmission screens
     logger.info("Passing astrophysical flux through transmission screens ...")
@@ -459,7 +482,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         plot = plot,
         keep_sky_cubes = plot,
     )
-    ipdb.set_trace()
     # the screens are no longer needed for this angle; free them before the next
     # stages allocate
     del transmission_screens
@@ -478,7 +500,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          {fyi}flux_all_sources_post_screen_post_aperture_<out>.png,
     #          {fyi}poster_post_aperture_flux_<out>.pdf
     instrument_dep_terms.pass_through_aperture(plot=plot)
-    ipdb.set_trace()
 
     # Pass from aperture to detector
     logger.info("Passing from aperture to detector...")
@@ -492,7 +513,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          each instrument background (dashed) and the total, plus the
     #          band-integrated background fraction of the total)
     instrument_dep_terms.pass_from_aperture_to_detector(plot=plot)
-    ipdb.set_trace()
 
     # disperse astrophysical signals (i.e., update the
     # OutputChannel objects; note that input astrophysical signals should still
@@ -512,20 +532,19 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          {int}astro_ph_sec_pixel_<channel>_angle_<angle>.csv (ph/s/pix
     #          per source + cumulative) and
     #          {fyi}astro_ph_sec_pixel_<channel>_angle_<angle>.pdf
-    ipdb.set_trace()
     instrument_dep_terms.disperse_astro_signals(plot=plot)
 
     # expose 2D detector frames per readout and apply detector effects
     logger.info(
         "Exposing detector to science signal and stamping detector effects to readout frames ..."
         )
-    ipdb.set_trace()
     # ( per channel and readout ([observation] N_int_per_angle): exposes the
     #   detector for t_int_frame (DetectorFrames: source_e, systematics_e,
-    #   total_e) and runs each effect; stores channel.readout_frames )
+    #   total_e, plus time_s / angle_index / readout_index / wavel_um) and runs
+    #   each effect; stores channel.readout_frames )
     # FYI out: log "Applied <n> detector effect(s) over <n> readout(s) for
     #          <channel>"
-    instrument_dep_terms.expose_plus_detector_effects()
+    instrument_dep_terms.expose_plus_detector_effects(angle_index=i_angle)
 
     # write the detector readouts to FITS (one HDU per output channel):
     # a cutout around the spectral trace at every angle, plus one full-frame
@@ -589,7 +608,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     instrument_dep_terms.write_true_readouts(
         angle_deg, qe, header_cards=header_cards, plot=plot
     )
-    ipdb.set_trace()
 
     # extract counts vs. wavelength from the readouts ([extraction] method:
     # Sharp & Birchall or box sum), and put them on the wavelength solution
@@ -622,7 +640,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          _angle_<angle>.png (one panel per channel: the true readout's
     #          spectrum per column and binned, overplotted in ADU / um)
     instrument_dep_terms.extract_spectra_from_readouts(plot=plot)
-    ipdb.set_trace()
 
     # write condensed information at this transmission screen angle (to avoid
     # mem leak)
@@ -648,7 +665,6 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         extraction_method=instrument_dep_terms.extraction_method,
         wavel_solution=instrument_dep_terms.wavel_solution,
     )
-    ipdb.set_trace()
 
 
 def run_single_calculation(
@@ -938,7 +954,6 @@ def run_single_calculation(
                         source_name=source_name, plot=plot, system_params=system_params
                     )
                 )
-        ipdb.set_trace()
 
         # put all the objects into the scene
         logger.info("Generating on-sky scene...")
@@ -954,7 +969,6 @@ def run_single_calculation(
         astro_scene_perfect_no_screen = astrophysical_sources.arrange_onsky_scene(
             incident_dict=sources_astroph, plot=plot
         )
-        ipdb.set_trace()
 
         # instantiate instrument effects, OutputChannel objects
         logger.info("Passing astrophysical flux through telescope aperture...")
@@ -986,7 +1000,6 @@ def run_single_calculation(
         #          "Wavelength bin <i> dispersion footprint is ... pixels";
         #          plot only, per channel: {fyi}footprint_bool_<channel>.png
         instrument_dep_terms.define_dispersion(plot=plot)
-        ipdb.set_trace()
 
         # make 1 full rotation
         angles_deg = np.linspace(
@@ -1024,17 +1037,40 @@ def run_single_calculation(
             qe=qe,
             save_dir=output_dir(config, COUNTS_TIME),
         )
-        ipdb.set_trace()
+
+        # cubes of photoelectron counts (wavelength, time, channel) from the BINNED
+        # extracted spectra (each channel's true readout, rebinned into the
+        # wavelength solution's bins), one file per (QE, DC)
+        logger.info("Assembling binned photoelectron cubes ...")
+        # ( reads <channel>/__electrons/__extracted_binned_adu (e-) from every
+        #   {int}angle_*_qe_<qe>.hdf5 of this run, sorted by angle; time axis = one
+        #   sample per readout, frames back to back )
+        # out:     {counts}binned_photoelectron_cube_qe_<qe>_dc_<dc>.fits per DC value:
+        #          PRIMARY (n_bins, n_times, 4) e- (no noise, no dark current; the
+        #          same for every DC), ERROR (S&B; depends on DC), WAVELENGTH and
+        #          TIME tables; log "Wrote binned photoelectron cube ..., shape ..."
+        # FYI out: plot only, first DC (the counts do not depend on DC):
+        #          {fyi}<YYYYMMDDHHMMSS>_binned_photoelectron_cube_qe_<qe>.png
+        #          (one 2D panel per channel: wavelength (y) vs. time (x), log colour)
+        photoelectron_cube_file_names = assemble_binned_photoelectron_cubes(
+            read_dir=output_dir(config, INTERMEDIATE),
+            qe=qe,
+            save_dir=output_dir(config, COUNTS_TIME),
+        )
+        if plot and photoelectron_cube_file_names:
+            plot_binned_photoelectron_cube(
+                read_binned_photoelectron_cube(photoelectron_cube_file_names[0]),
+                fyi_plot_path(
+                    config, f"binned_photoelectron_cube_qe_{qe:04.2f}.png"
+                ),
+                config=config,
+            )
 
         # 2D counts (e-) vs. wavelength and frame/time/angle, per channel and for the
-        # chopped signal (a final data product, next to the cubes): FITS always, PNG
-        # plots only if plot
+        # chopped signal (a final data product, next to the cubes): FITS and PNG
+        # plots always, whatever [tasks] print_fyi_plots says
         x_axis = config.get("plotting", "counts_vs_time_x_axis", fallback="frame")
-        logger.info(
-            "Writing counts vs. wavelength and %s (FITS%s) ...",
-            x_axis,
-            " + plots" if plot else "",
-        )
+        logger.info("Writing counts vs. wavelength and %s (FITS + plots) ...", x_axis)
         # ( for each cube: total counts; for the first cube also each component;
         #   5 panels each: CH1BR, CH2BR, CH3DK, CH4DK, chopped CH3DK - CH4DK;
         #   e- = ADU x gain; x axis from [plotting] counts_vs_time_x_axis =
@@ -1043,10 +1079,10 @@ def run_single_calculation(
         #          ..._<component>.fits per component (first DC only): one image HDU
         #          per panel (n_bins, n_readouts_total) in e-, WAVELENGTH and XEDGES
         #          tables; log "Wrote counts-vs-<x_axis> FITS (...) to ..."
-        # FYI out: the same names with .png (if plot);
+        # out:     the same names with .png (always, independent of print_fyi_plots);
         #          log "Saved counts-vs-<x_axis> plot (...) to ..."
         counts_vs_time_products_for_cubes(
-            cube_file_names, x_axis=x_axis, config=config, write_fits=True, plot=plot
+            cube_file_names, x_axis=x_axis, config=config, write_fits=True, plot=True
         )
 
         logger.info(
@@ -1056,7 +1092,8 @@ def run_single_calculation(
             "    per-source readout cutouts, for checking (one per angle): %s\n"
             "    true readout cutouts (one per angle and channel): %s\n"
             "  counts-vs-time products (cubes, 2D plots): %s\n"
-            "    extracted-spectra cubes: %s",
+            "    extracted-spectra cubes: %s\n"
+            "    binned photoelectron cubes (wavelength, time, channel): %s",
             qe,
             os.path.abspath(run_root),
             output_dir(config, INTERMEDIATE),
@@ -1069,6 +1106,8 @@ def run_single_calculation(
             "true_readout_angle_*_qe_" + f"{qe:04.2f}_<channel>.fits",
             output_dir(config, COUNTS_TIME),
             ", ".join(os.path.basename(f) for f in cube_file_names) or "none",
+            ", ".join(os.path.basename(f) for f in photoelectron_cube_file_names)
+            or "none",
         )
 
     else:
@@ -1270,6 +1309,24 @@ def parameter_sweep(
         aperture_array_definition = yaml.safe_load(file)
     n_apertures = len(aperture_array_definition["apertures"])
     logging.info("Number of apertures: %s", n_apertures)
+    # which aperture pairs form the nulling and imaging baselines (checked against the
+    # positions and the dark outputs' phases; ValueError on a mismatch)
+    # FYI out: log "Baselines: nulling b_n = ... m, imaging b_i = ... m (b_i / b_n = ...)"
+    #          (or "... no 'baselines' block ...")
+    baselines = check_baselines(aperture_array_definition, aperture_array_config_path)
+    if baselines:
+        logging.info(
+            "Baselines: nulling b_n = %.4g m, imaging b_i = %.4g m (b_i / b_n = %.4g)",
+            baselines["nulling_m"],
+            baselines["imaging_m"],
+            baselines["ratio"],
+        )
+    else:
+        logging.info(
+            "Aperture array %s has no 'baselines' block; nulling / imaging baselines "
+            "not checked",
+            aperture_array_config_path,
+        )
 
     # calculate the total collecting area of the telescope
     # ( n_apertures x pi (D/2)^2 from the aperture YAML and single_mirror_diameter;

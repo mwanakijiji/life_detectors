@@ -10,6 +10,7 @@ from astropy import units as u
 from astropy.io import fits
 
 from ...pipeline_registry import pipeline_stage
+from ...utils.helpers.aperture_array import check_baselines
 from ...utils.helpers.output_dirs import INTERMEDIATE, fyi_plot_path, output_dir
 from ...utils.helpers.wavelengths import incident_cube_wavelengths
 from ...utils.types import ConfigLike
@@ -262,6 +263,8 @@ def generate_instrument_transmission(
     ]
     with open(aperture_array_definition_file_name, "r", encoding="utf-8") as file:
         aperture_array_definition = yaml.safe_load(file)
+    # nulling / imaging baselines as declared in the file (ValueError on a mismatch)
+    check_baselines(aperture_array_definition, aperture_array_definition_file_name)
 
     # construct vectors
     A_vec = []  # amplitudes

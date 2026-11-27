@@ -148,3 +148,15 @@ def test_with_timestamp_prefix_keeps_directory():
     out = with_timestamp_prefix("/some/dir/plot.png")
     assert os.path.dirname(out) == "/some/dir"
     assert re.fullmatch(r"\d{14}_plot\.png", os.path.basename(out))
+
+
+def test_run_id_from_path():
+    # pylint: disable-next=import-outside-toplevel
+    from modules.utils.helpers.output_dirs import run_id_from_path
+
+    assert (
+        run_id_from_path("/save/run_20261127112954/products_counts_vs_time/c.fits")
+        == "run_20261127112954"
+    )
+    assert run_id_from_path("/save/run_20261127112954_2/") == "run_20261127112954_2"
+    assert run_id_from_path("/save/elsewhere/c.fits") is None

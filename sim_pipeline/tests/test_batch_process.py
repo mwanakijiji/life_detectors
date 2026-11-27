@@ -1007,7 +1007,7 @@ class TestRunSingleCalculation:
         # dispersion is defined once, before the loop over angles
         mock_instrument.define_dispersion.assert_called_once_with(plot=False)
         assert mock_instrument.generate_instrument_transmission.call_count == 2
-        assert mock_effect.reset.call_count == 2
+        assert [c.args for c in mock_effect.begin_angle.call_args_list] == [(0,), (1,)]
         assert mock_instrument.disperse_astro_signals.call_count == 2
         assert mock_instrument.expose_plus_detector_effects.call_count == 2
         assert mock_instrument.write_detector_readouts.call_count == 3
@@ -1395,6 +1395,19 @@ class TestRunAngles:
         files = sorted(p.name for p in tmp_path.iterdir())
         assert len(files) == 6
         assert all(name.endswith(f"_pid{os.getpid()}") for name in files)
+
+    def test_no_reset_each_angle_forces_serial(self, tmp_path, caplog):
+        import batch_process  # pylint: disable=import-outside-toplevel
+
+        ctx = _angle_ctx(tmp_path, n_cpus=2, start_method="fork")
+        ctx.config["detector_systematics"] = {"reset_each_angle": "False"}
+        with patch.object(batch_process, "_process_one_angle", _touch_angle_file):
+            batch_process._run_angles(ctx, np.linspace(0, 360, 4, endpoint=False))
+        files = sorted(p.name for p in tmp_path.iterdir())
+        assert len(files) == 4
+        # all in this process: state can carry from one angle to the next
+        assert all(name.endswith(f"_pid{os.getpid()}") for name in files)
+        assert "reset_each_angle = False" in caplog.text
 
     @pytest.mark.skipif(
         "fork" not in __import__("multiprocessing").get_all_start_methods(),

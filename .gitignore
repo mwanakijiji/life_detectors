@@ -7,3 +7,4 @@ sim_pipeline/htmlcov/
 dev_notebooks/*png
 dev_notebooks/*txt
 *png
+.claude/settings.local.json

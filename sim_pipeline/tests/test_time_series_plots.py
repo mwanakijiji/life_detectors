@@ -3,6 +3,7 @@
 # pytest fixtures are injected by argument name
 # pylint: disable=redefined-outer-name,protected-access
 
+import logging
 import os
 
 import matplotlib
@@ -13,6 +14,7 @@ matplotlib.use("Agg")
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 from astropy import units as u  # noqa: E402
+from astropy.io import fits  # noqa: E402
 
 from modules.core.calculator.extracted_cube import (  # noqa: E402
     assemble_extracted_spectra_cubes,
@@ -167,3 +169,51 @@ def test_products_without_plot_write_fits_only(cube_files):
     )
     assert len(written) == 1 + 3 + 1
     assert all(p.endswith(".fits") and os.path.exists(p) for p in written)
+
+
+def test_run_id_and_log_file_carried_from_cube_to_counts_vs_time(
+    tmp_path, make_output_channels, make_column_solution
+):
+    # a cube made inside a run directory, while logging to a file
+    run_dir = tmp_path / "save" / "run_20261127112954"
+    out_dir = run_dir / "products_counts_vs_time"
+    out_dir.mkdir(parents=True)
+    channels = make_output_channels(n_bins=N_BINS, gain=GAIN)
+    for channel in channels.values():
+        channel.detector.dark_current_rate_e_pix_sec = (
+            np.array([0.0]) * u.electron / (u.pix * u.s)
+        )
+    record_info_at_angle_and_qe(
+        angle_deg=0.0,
+        qe=0.7,
+        output_channels=channels,
+        save_dir=str(out_dir) + "/",
+        t_frame=10.0 * u.s,
+        subsidiary_spectra_adu={
+            name: {"star": np.ones((1, N_READ, N_BINS)) * u.adu} for name in NAMES
+        },
+        wavel_solution=make_column_solution(N_BINS),
+    )
+    log_path = tmp_path / "detectorsim_20261127_112954_pid1_abcd.log"
+    handler = logging.FileHandler(log_path)
+    logging.getLogger().addHandler(handler)
+    try:
+        cube_files = assemble_extracted_spectra_cubes(
+            read_dir=str(out_dir) + "/", qe=0.7, save_dir=str(out_dir) + "/"
+        )
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    cube = read_extracted_cube(cube_files[0])
+    assert cube["run_id"] == "run_20261127112954"
+    assert log_path.name in cube["log_files"]
+
+    out = str(tmp_path / "cvt.fits")
+    time_series.write_counts_vs_time_fits(cube, out)
+    with fits.open(out) as hdul:
+        header = hdul[0].header
+        assert header["RUNID"] == "run_20261127112954"
+        log_names = [v for k, v in header.items() if k.startswith("LOGFILE")]
+        assert log_path.name in log_names
+    assert time_series._provenance_line(cube).startswith("run: run_20261127112954; log:")
