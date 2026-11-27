@@ -21,6 +21,10 @@ from modules.core.instrumental.wavel_solution import (
     read_wavel_solution,
 )
 from modules.utils.helpers.hdf5_io import (
+    ELECTRONS_KEY,
+    EXTRACTED_BINNED_ERROR_KEY,
+    EXTRACTED_BINNED_KEY,
+    EXTRACTED_KEY,
     WAVEL_PER_COLUMN_KEY,
     WAVEL_SOLUTION_FILE_ATTR,
     X_END_KEY,
@@ -98,7 +102,7 @@ def test_hdf5_records_bin_x_columns_and_source(tmp_path, make_output_channels):
         output_channels=channels,
         save_dir=str(tmp_path) + "/",
         t_frame=10.0 * u.s,
-        extracted_spectra_adu=_extracted(3),
+        subsidiary_spectra_adu=_extracted(3),
         wavel_solution=solution,
     )
     with h5py.File(tmp_path / "angle_000.00_qe_0.70.hdf5", "r") as handle:
@@ -125,7 +129,7 @@ def test_hdf5_without_solution_raises(tmp_path, make_output_channels):
             output_channels=make_output_channels(n_bins=3),
             save_dir=str(tmp_path) + "/",
             t_frame=10.0 * u.s,
-            extracted_spectra_adu=_extracted(3),
+            subsidiary_spectra_adu=_extracted(3),
         )
 
 
@@ -140,7 +144,7 @@ def test_hdf5_column_wavelengths_interpolated_from_solution(
         output_channels=channels,
         save_dir=str(tmp_path) + "/",
         t_frame=10.0 * u.s,
-        extracted_spectra_adu=_extracted(3),
+        subsidiary_spectra_adu=_extracted(3),
         wavel_solution=solution,
     )
     with h5py.File(tmp_path / "angle_000.00_qe_0.70.hdf5", "r") as handle:
@@ -153,6 +157,45 @@ def test_hdf5_column_wavelengths_interpolated_from_solution(
         np.testing.assert_allclose(group["lower_edge"][1], expected)
 
 
+def test_hdf5_records_extracted_spectra(tmp_path, make_output_channels):
+    channels = make_output_channels(n_bins=3)
+    solution = _solution_for_channels(channels)
+    n_bins = solution.n_bins
+    extracted = {
+        name: {
+            "per_column": {"adu": np.full((1, 2, 3), i + 1.0) * u.adu},
+            "binned": {
+                "adu": np.full((1, 2, n_bins), 2.0 * (i + 1.0)) * u.adu,
+                "error_adu": None if i else np.full((1, 2, n_bins), 0.5) * u.adu,
+            },
+        }
+        for i, name in enumerate(NAMES)
+    }
+    record_info_at_angle_and_qe(
+        angle_deg=0.0,
+        qe=0.7,
+        output_channels=channels,
+        save_dir=str(tmp_path) + "/",
+        t_frame=10.0 * u.s,
+        subsidiary_spectra_adu=_extracted(3),
+        wavel_solution=solution,
+        extracted_spectra_adu=extracted,
+    )
+    with h5py.File(tmp_path / "angle_000.00_qe_0.70.hdf5", "r") as handle:
+        group = handle["__extracted_qe_0.70"]
+        ch = group["output_1_bright"]
+        gain = ch[ELECTRONS_KEY].attrs["gain_e_per_adu"]
+        np.testing.assert_allclose(ch[EXTRACTED_KEY][()], 1.0)
+        assert ch[EXTRACTED_BINNED_KEY].shape == (1, 2, n_bins)
+        np.testing.assert_allclose(ch[EXTRACTED_BINNED_KEY][()], 2.0)
+        np.testing.assert_allclose(ch[EXTRACTED_BINNED_ERROR_KEY][()], 0.5)
+        np.testing.assert_allclose(
+            ch[ELECTRONS_KEY][EXTRACTED_BINNED_KEY][()], 2.0 * gain
+        )
+        assert ch[EXTRACTED_KEY].attrs["unit"] == "adu"
+        assert EXTRACTED_BINNED_ERROR_KEY not in group["output_2_bright"]
+
+
 def test_cubes_still_assemble_with_solution_datasets(tmp_path, make_output_channels):
     channels = make_output_channels(n_bins=3)
     solution = _solution_for_channels(channels)
@@ -163,7 +206,7 @@ def test_cubes_still_assemble_with_solution_datasets(tmp_path, make_output_chann
             output_channels=channels,
             save_dir=str(tmp_path) + "/",
             t_frame=10.0 * u.s,
-            extracted_spectra_adu=_extracted(3),
+            subsidiary_spectra_adu=_extracted(3),
             wavel_solution=solution,
         )
     written = assemble_extracted_spectra_cubes(

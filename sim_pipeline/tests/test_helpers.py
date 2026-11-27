@@ -403,9 +403,14 @@ class TestSpectrumPlots:
             "zodiacal_emission_2d.png",
             "zodiacal_spectrum_los.png",
         ]:
-            path = tmp_path / "fyi_plots" / name
-            assert path.exists() and path.stat().st_size > 0, name
-            assert not (tmp_path / name).exists(), f"{name} written outside fyi_plots"
+            # FYI plot names are prefixed with the time written: YYYYMMDDHHMMSS_
+            matches = list((tmp_path / "fyi_plots").glob("*_" + name))
+            assert len(matches) == 1, name
+            path = matches[0]
+            prefix = path.name[: -len(name)]
+            assert len(prefix) == 15 and prefix[:14].isdigit() and prefix[14] == "_"
+            assert path.stat().st_size > 0, name
+            assert not list(tmp_path.glob("*" + name)), f"{name} written outside fyi_plots"
         assert plt.get_fignums() == []
 
 
@@ -503,7 +508,7 @@ class TestRecordInfoAtAngleAndQe:
             save_dir=save_dir,
             t_frame=10.0 * u.s,
             wavel_solution=make_column_solution(3),
-            extracted_spectra_adu=extracted,
+            subsidiary_spectra_adu=extracted,
         )
 
         with h5py.File(tmp_path / "angle_045.00_qe_0.70.hdf5", "r") as handle:
@@ -560,7 +565,7 @@ class TestRecordInfoAtAngleAndQe:
             save_dir=save_dir,
             t_frame=10.0 * u.s,
             wavel_solution=make_column_solution(3),
-            extracted_spectra_adu=extracted,
+            subsidiary_spectra_adu=extracted,
         )
 
         with h5py.File(tmp_path / "angle_045.00_qe_0.70.hdf5", "r") as handle:
@@ -600,7 +605,7 @@ class TestRecordInfoAtAngleAndQe:
             save_dir=save_dir,
             t_frame=10.0 * u.s,
             wavel_solution=make_column_solution(3),
-            extracted_spectra_adu=extracted,
+            subsidiary_spectra_adu=extracted,
             extracted_errors_adu=errors,
             extraction_method="sharp_birchall",
         )
@@ -632,7 +637,7 @@ class TestRecordInfoAtAngleAndQe:
                 save_dir=str(tmp_path) + "/",
                 t_frame=10.0 * u.s,
                 wavel_solution=make_column_solution(3),
-                extracted_spectra_adu=self._extracted(1, 3, n_dc=2),
+                subsidiary_spectra_adu=self._extracted(1, 3, n_dc=2),
             )
 
     def test_replaces_stale_file(
@@ -650,7 +655,7 @@ class TestRecordInfoAtAngleAndQe:
             save_dir=save_dir,
             t_frame=10.0 * u.s,
             wavel_solution=make_column_solution(3),
-            extracted_spectra_adu=self._extracted(1, 3),
+            subsidiary_spectra_adu=self._extracted(1, 3),
         )
 
         with h5py.File(hdf5_path, "r") as handle:

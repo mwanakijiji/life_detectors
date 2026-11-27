@@ -21,6 +21,7 @@ from modules.core.instrumental.wavel_solution import (  # noqa: E402
     WavelSolution,
     apply_wavel_solution,
     read_wavel_solution,
+    rebin_columns_to_wavel_bins,
     wavel_at_x,
     wavel_solution_file_from_config,
 )
@@ -204,6 +205,7 @@ def test_extraction_puts_spectra_on_wavelength_solution(config, tmp_path):
         }
     instr.expose_plus_detector_effects()
     instr.write_detector_readouts(str(tmp_path / "readouts.fits"))
+    instr.write_true_readouts(angle_deg=0.0, qe=1.0)
     instr.extract_spectra_from_readouts(plot=False)
 
     assert set(instr.extracted_spectra_wavel) == set(instr.output_channels)
@@ -218,6 +220,103 @@ def test_extraction_puts_spectra_on_wavelength_solution(config, tmp_path):
         entry["spectra_adu_per_um"]["star"],
         entry["spectra_adu"]["star"] / entry["width"],
     )
+
+    # the channel's one physical spectrum (from the true readout), in two forms
+    extracted = instr.extracted_spectra_adu["output_3_dark"]
+    channel = instr.output_channels["output_3_dark"]
+    assert channel.extracted_spectra_adu is extracted
+    per_column, binned = extracted["per_column"], extracted["binned"]
+    assert u.allclose(per_column["adu"], channel.extracted_readout_adu)
+    assert u.allclose(per_column["wavel"], entry["wavel"])
+    # one source only: the true readout's spectrum is that source's
+    assert u.allclose(per_column["adu"], entry["spectra_adu"]["star"])
+    assert binned["adu"].shape == (1, 2, n_bins)
+    assert u.allclose(binned["wavel"], instr.wavel_solution.wavel_cen)
+    np.testing.assert_allclose(binned["coverage"], 1.0)
+    # flux conserving: the bins span exactly the trace columns
+    assert u.allclose(binned["adu"].sum(axis=-1), per_column["adu"].sum(axis=-1))
+
+
+def test_extraction_needs_true_readouts(config, tmp_path):
+    config["extraction"]["profile_center_y_pix"] = "101.5"
+    config["extraction"]["profile_sigma_y_pix"] = "0.5"
+    instr = InstrumentDepTerms(config, sources_astroph={}, sources_to_include=[])
+    instr.define_dispersion(plot=False)
+    instr.expose_plus_detector_effects()
+    instr.write_detector_readouts(str(tmp_path / "readouts.fits"))
+    with pytest.raises(ValueError, match="write_true_readouts"):
+        instr.extract_spectra_from_readouts(plot=False)
+
+
+class TestRebinColumnsToWavelBins:
+    def test_aligned_bins_sum_columns(self):
+        values = np.array([[1.0, 2.0, 3.0, 4.0]])
+        edges = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        binned, err, cov = rebin_columns_to_wavel_bins(
+            values, edges[:-1], edges[1:], np.array([1.0, 3.0]), np.array([3.0, 5.0])
+        )
+        np.testing.assert_allclose(binned, [[3.0, 7.0]])
+        np.testing.assert_allclose(cov, 1.0)
+        assert err is None
+
+    def test_mid_column_edges_split_by_wavelength_overlap(self):
+        values = np.array([2.0, 4.0])
+        col_lo, col_hi = np.array([0.0, 1.0]), np.array([1.0, 3.0])
+        binned, _, _ = rebin_columns_to_wavel_bins(
+            values, col_lo, col_hi, np.array([0.0, 0.5]), np.array([0.5, 3.0])
+        )
+        # half of column 0 in each bin; all of column 1 in the second
+        np.testing.assert_allclose(binned, [1.0, 1.0 + 4.0])
+        assert np.isclose(binned.sum(), values.sum())
+
+    def test_constant_density_gives_counts_proportional_to_width(self):
+        col_edges = np.geomspace(5.0, 10.0, 41)
+        density = 3.0  # ADU per um
+        values = density * np.diff(col_edges)
+        bin_edges = np.geomspace(5.0, 10.0, 8)
+        binned, _, _ = rebin_columns_to_wavel_bins(
+            values, col_edges[:-1], col_edges[1:], bin_edges[:-1], bin_edges[1:]
+        )
+        np.testing.assert_allclose(binned, density * np.diff(bin_edges))
+
+    def test_decreasing_wavelength_and_nan_columns(self):
+        values = np.array([np.nan, 1.0, 1.0])
+        col_lo = np.array([np.nan, 2.0, 1.0])
+        col_hi = np.array([np.nan, 1.0, 0.0])
+        binned, _, cov = rebin_columns_to_wavel_bins(
+            values, col_lo, col_hi, np.array([0.0]), np.array([2.0])
+        )
+        np.testing.assert_allclose(binned, [2.0])
+        np.testing.assert_allclose(cov, [1.0])
+
+    def test_partially_covered_bin_is_nan(self, caplog):
+        values = np.array([1.0, 1.0])
+        with caplog.at_level("WARNING"):
+            binned, err, cov = rebin_columns_to_wavel_bins(
+                values,
+                np.array([0.0, 1.0]),
+                np.array([1.0, 2.0]),
+                np.array([0.0, 1.5]),
+                np.array([1.0, 2.5]),
+                error=np.array([0.1, 0.1]),
+            )
+        np.testing.assert_allclose(cov, [1.0, 0.5])
+        assert binned[0] == 1.0 and np.isnan(binned[1])
+        assert np.isnan(err[1])
+        assert "not fully covered" in caplog.text
+
+    def test_error_propagation(self):
+        values = np.ones((2, 3))
+        error = np.array([[0.3, 0.4, 0.0], [1.0, 1.0, 1.0]])
+        binned, err, _ = rebin_columns_to_wavel_bins(
+            values,
+            np.array([0.0, 1.0, 2.0]),
+            np.array([1.0, 2.0, 3.0]),
+            np.array([0.0, 2.0]),
+            np.array([2.0, 3.0]),
+            error=error,
+        )
+        np.testing.assert_allclose(err, [[0.5, 0.0], [np.sqrt(2.0), 1.0]])
 
 
 def test_plot_extracted_spectra_writes_png(config, tmp_path):

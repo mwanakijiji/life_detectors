@@ -161,8 +161,15 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path):
     n_angles = int(cfg["smoke_test"]["observation.N_angles"])
     n_read = int(cfg["smoke_test"]["observation.N_int_per_angle"])
     expected_bins = int(np.floor(np.log(18.0 / 4.0) / np.log(1.0 + 1.0 / 20.0)))
+    # per-column extraction: 2.2 detector columns per wavelength bin
+    expected_cols = int(round(expected_bins * 2.2))
     with fits.open(cubes[0]) as hdul:
-        assert hdul[0].data.shape == (expected_bins, n_angles * n_read, 4)
-    assert not list(intermediate.glob("readouts_full_example_*.fits"))
-    assert len(list(intermediate.glob("readouts_angle_*.fits"))) == n_angles
+        assert hdul[0].data.shape == (expected_cols, n_angles * n_read, 4)
+    assert not list(intermediate.glob("perfect_astro_sig_readout_full_example_*.fits"))
+    assert (
+        len(list(intermediate.glob("perfect_astro_sig_readout_angle_*.fits")))
+        == n_angles
+    )
+    # one true readout per angle and channel
+    assert len(list(intermediate.glob("true_readout_angle_*_CH*.fits"))) == 4 * n_angles
     assert elapsed_s < 120, f"smoke run took {elapsed_s:.0f} s"

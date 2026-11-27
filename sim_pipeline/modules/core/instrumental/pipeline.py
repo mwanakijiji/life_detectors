@@ -7,10 +7,21 @@ from typing import Dict, List
 
 import astropy.units as u
 import numpy as np
+from astropy.io import fits
 
-from ...utils.helpers.output_dirs import FYI, INTERMEDIATE, output_dir
+from ...utils.helpers.output_dirs import INTERMEDIATE, fyi_plot_path, output_dir
 from ...utils.types import ConfigLike
-from ...viz.extraction import plot_extracted_spectra, plot_extraction_profile
+from ...utils.helpers.keys import (
+    canonical_angle_deg,
+    canonical_qe,
+    format_true_readout_name,
+)
+from ...viz.extraction import (
+    plot_extracted_column_vs_binned,
+    plot_extracted_spectra,
+    plot_extraction_profile,
+    plot_true_readouts,
+)
 from . import aperture, dispersion, effects, readouts, transmission
 from .aperture import (
     BACKGROUND_REGISTRY,
@@ -24,6 +35,8 @@ from .wavel_solution import (
     WavelSolution,
     apply_wavel_solution,
     read_wavel_solution,
+    rebin_columns_to_wavel_bins,
+    wavel_at_x,
     wavel_solution_file_from_config,
 )
 
@@ -66,9 +79,17 @@ class InstrumentDepTerms:
 
         # set by the readout/extraction stages at each angle
         self.readouts_file_name: str | None = None
+        # {channel name: true readout FITS} of this angle (write_true_readouts)
+        self.true_readout_file_names: Dict[str, str] = {}
         self.extraction_method: str | None = None
-        self.extracted_spectra_adu: dict = {}
+        # per-component (per-source) spectra: {channel: {component: (n_dc,
+        # n_readouts, n_cols) ADU}} (diagnostic)
+        self.subsidiary_spectra_adu: dict = {}
         self.extracted_errors_adu: dict = {}
+        # the one physical spectrum extracted from each channel's true readout:
+        # {channel: {"per_column": {...}, "binned": {...}}} (see
+        # extract_spectra_from_readouts)
+        self.extracted_spectra_adu: dict = {}
         # extracted spectra on the wavelength solution (see apply_wavel_solution)
         self.extracted_spectra_wavel: dict = {}
 
@@ -234,6 +255,48 @@ class InstrumentDepTerms:
             self.readouts_file_name = written
         return written
 
+    def write_true_readouts(
+        self,
+        angle_deg: float,
+        qe: float,
+        header_cards: dict | None = None,
+        plot: bool = False,
+    ) -> Dict[str, str]:
+        """
+        Stage: write each channel's true readout (all ADU contributions summed; no
+        noise or dark current yet) to its own cutout FITS in intermediate/,
+        true_readout_angle_<angle>_qe_<qe>_<CHANNEL>.fits; the extraction then also
+        extracts these. With plot=True, also writes the FYI plot
+        fyi_plots/<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png.
+
+        Returns {channel name: path}.
+        """
+        save_dir = output_dir(self.config, INTERMEDIATE)
+        self.true_readout_file_names = readouts.write_true_readouts(
+            self.output_channels,
+            lambda fits_channel: save_dir
+            + format_true_readout_name(angle_deg, qe, fits_channel),
+            t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
+            header_cards=header_cards,
+        )
+        if plot:  # pragma: no cover
+            images, origins = {}, {}
+            for name, file_name in self.true_readout_file_names.items():
+                with fits.open(file_name) as hdul:
+                    images[name] = np.asarray(hdul[0].data[0], dtype=float)
+                    origins[name] = (int(hdul[0].header["Y0"]), int(hdul[0].header["X0"]))
+            plot_true_readouts(
+                images,
+                origins,
+                fyi_plot_path(
+                    self.config,
+                    f"true_readout_angle_{canonical_angle_deg(angle_deg):06.2f}"
+                    f"_qe_{canonical_qe(qe):04.2f}.png",
+                ),
+                angle_deg=angle_deg,
+            )
+        return self.true_readout_file_names
+
     def load_wavel_solution(self) -> WavelSolution:
         """
         Read the wavelength solution once ([extraction] file_name_wavel_solution_read,
@@ -290,15 +353,81 @@ class InstrumentDepTerms:
         self.wavel_solution = solution
         return solution
 
+    def _build_extracted_spectra(self, solution: WavelSolution) -> dict:
+        """Each channel's true-readout spectrum per column and rebinned into the
+        wavelength solution's bins (see extract_spectra_from_readouts)."""
+        out = {}
+        for name, channel in self.output_channels.items():
+            if channel.extracted_readout_adu is None:
+                raise ValueError(
+                    f"{name}: no spectrum extracted from the true readout; run "
+                    "write_true_readouts before extract_spectra_from_readouts"
+                )
+            x_cen = np.asarray(channel.extracted_x_col_pix, dtype=float)
+            col_lo = wavel_at_x(solution, x_cen - 0.5)
+            col_hi = wavel_at_x(solution, x_cen + 0.5)
+            adu = u.Quantity(channel.extracted_readout_adu, u.adu)
+            error = channel.extracted_error_adu
+            error_value = None if error is None else u.Quantity(error, u.adu).value
+            bin_lo = solution.wavel_lo.to_value(u.um)
+            bin_hi = solution.wavel_hi.to_value(u.um)
+            binned, binned_error, coverage = rebin_columns_to_wavel_bins(
+                adu.value, col_lo, col_hi, bin_lo, bin_hi, error=error_value
+            )
+            entry = {
+                "per_column": {
+                    "x_col_pix": x_cen * u.pix,
+                    "wavel": wavel_at_x(solution, x_cen) * u.um,
+                    "wavel_lo": col_lo * u.um,
+                    "wavel_hi": col_hi * u.um,
+                    "adu": adu,
+                    "error_adu": None if error is None else u.Quantity(error, u.adu),
+                },
+                "binned": {
+                    "wavel": solution.wavel_cen,
+                    "wavel_lo": solution.wavel_lo,
+                    "wavel_hi": solution.wavel_hi,
+                    "width": solution.width,
+                    "adu": binned * u.adu,
+                    "error_adu": None if binned_error is None else binned_error * u.adu,
+                    "coverage": coverage,
+                },
+            }
+            channel.extracted_spectra_adu = entry
+            out[name] = entry
+        return out
+
     def extract_spectra_from_readouts(self, plot: bool = False) -> None:
         """
         Stage: extract spectra from the readout FITS with the configured method, then
-        put them on the wavelength solution (self.extracted_spectra_wavel; see
-        wavel_solution.apply_wavel_solution).
+        put them on the wavelength solution.
+
+        Sets:
+            self.subsidiary_spectra_adu  {channel: {component: (n_dc, n_readouts,
+                n_cols) ADU}}: each source extracted from its own noiseless frame
+            self.extracted_spectra_wavel  the subsidiary spectra on the wavelength
+                solution (see wavel_solution.apply_wavel_solution)
+            self.extracted_spectra_adu  {channel: {
+                "per_column": {"x_col_pix" (n_cols,) pix, "wavel", "wavel_lo",
+                    "wavel_hi" (n_cols,) um at each column's centre / x edges,
+                    "adu" (n_dc, n_readouts, n_cols) ADU per column,
+                    "error_adu" same shape, or None (box sum)},
+                "binned": {"wavel" (bin centres), "wavel_lo", "wavel_hi", "width"
+                    (n_bins,) um, "adu" (n_dc, n_readouts, n_bins) ADU per bin,
+                    "error_adu" same shape or None, "coverage" (n_bins,) fraction of
+                    each bin covered by columns},
+                }}: the one physical spectrum of each channel, extracted from its
+                true readout (write_true_readouts must have run); the binned form
+                is the per-column one rebinned into the wavelength solution's bins
+                (rebin_columns_to_wavel_bins: flux-conserving, each column's ADU
+                spread uniformly over its wavelength span). Also stored on each
+                channel as channel.extracted_spectra_adu.
 
         With plot=True, writes fyi_plots/extracted_spectra_angle_<angle>.png (one
         panel per channel; first readout and first dark-current value; wavelength on
-        the bottom axis, detector pixel column on the top axis).
+        the bottom axis, detector pixel column on the top axis), and
+        fyi_plots/extracted_spectra_column_vs_binned_angle_<angle>.png (one panel per
+        channel: the true readout's spectrum per column and binned, in ADU / um).
         """
         method = str(
             _config_get(self.config, "extraction", "method", "sharp_birchall")
@@ -322,7 +451,12 @@ class InstrumentDepTerms:
         )
         # the per-column wavelengths are needed to know which columns are on the trace
         solution = self.load_wavel_solution()
-        self.extracted_spectra_adu = readouts.extract_spectra_from_readouts(
+        if not self.true_readout_file_names:
+            raise ValueError(
+                "The extracted spectrum is that of each channel's true readout; run "
+                "write_true_readouts before extract_spectra_from_readouts"
+            )
+        self.subsidiary_spectra_adu = readouts.extract_spectra_from_readouts(
             self.output_channels,
             self.readouts_file_name,
             wavel_solution=solution,
@@ -332,6 +466,7 @@ class InstrumentDepTerms:
             method=method,
             t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
             dc_rates=dc_rates,
+            true_readout_files=self.true_readout_file_names or None,
         )
         self.extraction_method = method
         self.extracted_errors_adu = {
@@ -343,15 +478,23 @@ class InstrumentDepTerms:
             if ch.extracted_error_adu is not None
         }
 
+        self.extracted_spectra_adu = self._build_extracted_spectra(solution)
+
         # attach the wavelength solution to the extracted spectra (per column)
         self.extracted_spectra_wavel = apply_wavel_solution(
-            self.extracted_spectra_adu,
+            self.subsidiary_spectra_adu,
             solution,
             self.extracted_errors_adu,
             x_col_pix={
                 name: ch.extracted_x_col_pix for name, ch in self.output_channels.items()
             },
         )
+        # for checking / plotting: the per-source simulator truth and the spectrum
+        # extracted from the true readout
+        for name, entry in self.extracted_spectra_wavel.items():
+            channel = self.output_channels[name]
+            entry["sim_truth_adu"] = channel.sim_truth_adu
+            entry["extracted_readout_adu"] = channel.extracted_readout_adu
 
         if plot:  # pragma: no cover
             angle_deg = next(iter(self.output_channels.values())).angle_deg
@@ -368,13 +511,22 @@ class InstrumentDepTerms:
                 )
                 plot_extraction_profile(
                     ref_channel.extraction_profile,
-                    output_dir(self.config, FYI) + "extraction_profile.png",
+                    fyi_plot_path(self.config, "extraction_profile.png"),
                 )
             plot_extracted_spectra(
                 self.extracted_spectra_wavel,
                 self.config,
-                output_dir(self.config, FYI) + f"extracted_spectra{angle_tag}.png",
+                fyi_plot_path(self.config, f"extracted_spectra{angle_tag}.png"),
                 dc_rates=dc_rates,
                 angle_deg=angle_deg,
                 extraction_method=method,
+            )
+            # each channel's extracted spectrum: per column and binned, overplotted
+            plot_extracted_column_vs_binned(
+                self.extracted_spectra_adu,
+                fyi_plot_path(
+                    self.config, f"extracted_spectra_column_vs_binned{angle_tag}.png"
+                ),
+                angle_deg=angle_deg,
+                dc_rates=dc_rates,
             )

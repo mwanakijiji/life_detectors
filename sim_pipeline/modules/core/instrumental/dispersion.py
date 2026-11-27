@@ -17,8 +17,8 @@ from astropy.io import fits
 
 from ...pipeline_registry import pipeline_stage
 from ...utils.helpers.output_dirs import (
-    FYI,
     INTERMEDIATE,
+    fyi_plot_path,
     output_dir,
     resolve_in_run_dir,
 )
@@ -365,7 +365,7 @@ def define_dispersion_on_detectors(
             plot_detector_footprint(
                 DispersionLaw.footprint_image(footprint_cube),
                 config,
-                output_dir(config, FYI) + f"footprint_bool_{output_channel.name}.png",
+                fyi_plot_path(config, f"footprint_bool_{output_channel.name}.png"),
             )
 
     return dispersion_law
@@ -537,9 +537,8 @@ def disperse_astro_signals(
                 file_name_csv,
             )
 
-            file_name_plot = (
-                output_dir(config, FYI)
-                + f"astro_ph_sec_pixel_{output_channel.name}{angle_tag}.pdf"
+            file_name_plot = fyi_plot_path(
+                config, f"astro_ph_sec_pixel_{output_channel.name}{angle_tag}.pdf"
             )
             plot_astro_ph_sec_pixel(
                 output_channel.name,

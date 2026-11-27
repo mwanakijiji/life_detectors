@@ -30,7 +30,9 @@ from modules.core.instrumental.readouts import (
     extract_spectra_from_readouts,
     gaussian_trace_profile,
     write_detector_readouts,
+    write_true_readouts,
 )
+from modules.core.instrumental.wavel_solution import apply_wavel_solution
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APERTURE_YAML = REPO_ROOT / "sim_pipeline/config/aperture_array_double_bracewell.yaml"
@@ -1277,7 +1279,7 @@ class TestDetectorReadouts:
         assert star.shape == (1, 3, 7)
         np.testing.assert_allclose(channel.extracted_x_col_pix, 300.5 + np.arange(7))
         np.testing.assert_allclose(channel.extracted_npix_eff, 3.0)  # rows summed
-        assert channel.extracted_spectra_adu["star"] is star
+        assert channel.subsidiary_spectra_adu["star"] is star
         assert channel.extracted_error_adu is None
         for i, frames in enumerate(channel.readout_frames):
             image_adu = frames.source_e["star"] / 2.0
@@ -1415,6 +1417,173 @@ class TestDetectorReadouts:
                 method="nope",
                 **make_extraction_kwargs(detector_geometry_config),
             )
+
+
+class TestTrueReadouts:
+    """True readouts (all ADU contributions summed) and the per-source 'perfect' file."""
+
+    def test_true_readout_is_sum_of_per_source_frames(
+        self, detector_geometry_config, tmp_path
+    ):
+        channels = TestDetectorReadouts._ramp_channels(detector_geometry_config)
+        perfect = str(tmp_path / "perfect.fits")
+        write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
+        written = write_true_readouts(
+            channels,
+            lambda ch: str(tmp_path / f"true_{ch}.fits"),
+            t_frame=10.0 * u.s,
+            header_cards={"ANGLE": 30.0},
+        )
+        # one file per channel
+        assert set(written) == set(channels)
+        with fits.open(perfect) as hdul:
+            assert hdul[0].header["PERFECT"] is True
+            assert hdul["CH3DK"].header["PERFECT"] is True
+            per_source = np.asarray(hdul["CH3DK"].data)  # (n_comp, n_read, ny, nx)
+            y0x0 = (hdul["CH3DK"].header["Y0"], hdul["CH3DK"].header["X0"])
+        with fits.open(written["output_3_dark"]) as hdul:
+            header = hdul[0].header
+            assert header["TRUERDT"] is True
+            assert header["CHANNEL"] == "CH3DK"
+            assert header["ANGLE"] == 30.0
+            assert (header["Y0"], header["X0"]) == y0x0
+            assert any("No noise" in str(c) for c in header["COMMENT"])
+            np.testing.assert_array_equal(hdul[0].data, per_source.sum(axis=0))
+
+    def test_extraction_of_true_readout_and_sim_truth(
+        self, detector_geometry_config, tmp_path, make_extraction_kwargs, caplog
+    ):
+        channels = TestDetectorReadouts._ramp_channels(detector_geometry_config)
+        perfect = str(tmp_path / "perfect.fits")
+        write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
+        true_files = write_true_readouts(
+            channels, lambda ch: str(tmp_path / f"true_{ch}.fits"), t_frame=10.0 * u.s
+        )
+        with caplog.at_level("WARNING"):
+            extracted = extract_spectra_from_readouts(
+                channels,
+                perfect,
+                t_frame=10.0 * u.s,
+                dc_rates=[0.1, 0.5],
+                true_readout_files=true_files,
+                **make_extraction_kwargs(detector_geometry_config),
+            )
+        assert "differs from the sum" not in caplog.text
+        channel = channels["output_3_dark"]
+        # linear extraction: true readout spectrum = sum of the per-source spectra
+        summed = sum(spec.value for spec in extracted["output_3_dark"].values())
+        assert channel.extracted_readout_adu.shape == (2, 3, 7)
+        np.testing.assert_allclose(channel.extracted_readout_adu.value, summed)
+        # sim truth: per-source column sums of the noiseless frames, no extraction
+        with fits.open(perfect) as hdul:
+            data = np.asarray(hdul["CH3DK"].data)
+            comps = [hdul["CH3DK"].header[f"COMP{i}"] for i in range(data.shape[0])]
+        for i, comp in enumerate(comps):
+            np.testing.assert_allclose(
+                channel.sim_truth_adu[comp].value, data[i].sum(axis=-2)
+            )
+
+    def test_no_true_readout_leaves_it_none(
+        self, channels_with_frames_factory, tmp_path, make_extraction_kwargs
+    ):
+        channels, config = channels_with_frames_factory()
+        perfect = str(tmp_path / "perfect.fits")
+        write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
+        extract_spectra_from_readouts(
+            channels,
+            perfect,
+            method="box_sum",
+            **make_extraction_kwargs(config),
+        )
+        assert channels["output_3_dark"].extracted_readout_adu is None
+        assert channels["output_3_dark"].sim_truth_adu  # still filled
+
+    @pytest.fixture
+    def channels_with_frames_factory(self, detector_geometry_config):
+        def _make():
+            return (
+                TestDetectorReadouts._ramp_channels(detector_geometry_config),
+                detector_geometry_config,
+            )
+
+        return _make
+
+    def test_plots_write_pngs(
+        self, detector_geometry_config, tmp_path, make_extraction_kwargs
+    ):
+        # pylint: disable-next=import-outside-toplevel
+        from modules.viz.extraction import plot_extracted_spectra, plot_true_readouts
+
+        channels = TestDetectorReadouts._ramp_channels(detector_geometry_config)
+        perfect = str(tmp_path / "perfect.fits")
+        write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
+        true_files = write_true_readouts(
+            channels, lambda ch: str(tmp_path / f"true_{ch}.fits"), t_frame=10.0 * u.s
+        )
+        kwargs = make_extraction_kwargs(detector_geometry_config)
+        extracted = extract_spectra_from_readouts(
+            channels,
+            perfect,
+            t_frame=10.0 * u.s,
+            dc_rates=[0.1],
+            true_readout_files=true_files,
+            **kwargs,
+        )
+        entries = apply_wavel_solution(
+            extracted,
+            kwargs["wavel_solution"],
+            {n: {"error": ch.extracted_error_adu} for n, ch in channels.items()},
+            x_col_pix={n: ch.extracted_x_col_pix for n, ch in channels.items()},
+        )
+        for name, entry in entries.items():
+            entry["sim_truth_adu"] = channels[name].sim_truth_adu
+            entry["extracted_readout_adu"] = channels[name].extracted_readout_adu
+        out = tmp_path / "spectra.png"
+        plot_extracted_spectra(entries, {}, str(out), dc_rates=[0.1], angle_deg=0.0)
+        assert out.exists() and out.stat().st_size > 0
+
+        images, origins = {}, {}
+        for name, file_name in true_files.items():
+            with fits.open(file_name) as hdul:
+                images[name] = np.asarray(hdul[0].data[0])
+                origins[name] = (hdul[0].header["Y0"], hdul[0].header["X0"])
+        out = tmp_path / "true_readout.png"
+        plot_true_readouts(images, origins, str(out), angle_deg=0.0)
+        assert out.exists() and out.stat().st_size > 0
+
+    def test_column_vs_binned_plot_writes_png(self, tmp_path):
+        # pylint: disable-next=import-outside-toplevel
+        from modules.viz.extraction import plot_extracted_column_vs_binned
+
+        # 6 columns of 1 um each, rebinned into 3 bins of 2 um; with and without error
+        col_lo = np.arange(6.0, 12.0)
+        adu = np.arange(1.0, 7.0).reshape(1, 1, 6)
+        entry = {
+            "per_column": {
+                "wavel": (col_lo + 0.5) * u.um,
+                "wavel_lo": col_lo * u.um,
+                "wavel_hi": (col_lo + 1.0) * u.um,
+                "adu": adu * u.adu,
+                "error_adu": 0.1 * adu * u.adu,
+            },
+            "binned": {
+                "wavel": np.array([7.0, 9.0, 11.0]) * u.um,
+                "wavel_lo": np.array([6.0, 8.0, 10.0]) * u.um,
+                "wavel_hi": np.array([8.0, 10.0, 12.0]) * u.um,
+                "width": np.full(3, 2.0) * u.um,
+                "adu": np.array([3.0, 7.0, np.nan]).reshape(1, 1, 3) * u.adu,
+                "error_adu": None,
+                "coverage": np.array([1.0, 1.0, 0.5]),
+            },
+        }
+        out = tmp_path / "column_vs_binned.png"
+        plot_extracted_column_vs_binned(
+            {"output_1_bright": entry, "output_3_dark": entry},
+            str(out),
+            angle_deg=0.0,
+            dc_rates=[0.1],
+        )
+        assert out.exists() and out.stat().st_size > 0
 
 
 class TestGaussianTraceProfile:

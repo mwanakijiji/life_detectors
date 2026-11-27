@@ -22,7 +22,7 @@ from ..core.planet_spectrum_provider import PlanetSpectrumProvider
 from ..data.spectra import load_spectrum_from_file
 from ..pipeline_registry import pipeline_stage
 from ..utils.helpers.keys import parse_sky_position_arcsec_yx
-from ..utils.helpers.output_dirs import FYI, INTERMEDIATE, output_dir
+from ..utils.helpers.output_dirs import INTERMEDIATE, fyi_plot_path, output_dir
 from ..utils.helpers.wavelengths import incident_cube_wavelengths
 from ..viz.astrophysical import plot_incident_flux, plot_onsky_scene_fyi
 
@@ -502,9 +502,7 @@ class AstrophysicalSources:
         incident_dict["pre_screen_astro_flux_ph_sec_m2_um"] = flux_incident
 
         if plot:  # pragma: no cover
-            file_name_plot = (
-                output_dir(self.config, FYI) + f"incident_{source_name}.png"
-            )
+            file_name_plot = fyi_plot_path(self.config, f"incident_{source_name}.png")
             plot_incident_flux(
                 incident_dict["wavel"],
                 incident_dict["pre_screen_astro_flux_ph_sec_m2_um"],
@@ -666,7 +664,7 @@ class AstrophysicalSources:
             plot_onsky_scene_fyi(
                 canvas_3D_dict,
                 source_collapsed_scene_no_screen,
-                output_dir(self.config, FYI) + "scene_no_screen_fyi.png",
+                fyi_plot_path(self.config, "scene_no_screen_fyi.png"),
             )
 
             # save the scene to FITS: total + one HDU per source in the scene (all

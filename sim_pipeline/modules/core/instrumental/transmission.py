@@ -10,7 +10,7 @@ from astropy import units as u
 from astropy.io import fits
 
 from ...pipeline_registry import pipeline_stage
-from ...utils.helpers.output_dirs import FYI, INTERMEDIATE, output_dir
+from ...utils.helpers.output_dirs import INTERMEDIATE, fyi_plot_path, output_dir
 from ...utils.helpers.wavelengths import incident_cube_wavelengths
 from ...utils.types import ConfigLike
 from ...viz.transmission import (
@@ -738,11 +738,10 @@ def pass_through_transmission_screens(
         #     ipdb.set_trace()
         #
         if plot:  # pragma: no cover
-            fyi_dir = output_dir(config, FYI)
-            file_name_plot = (
-                fyi_dir
-                + f"flux_of_{source_name}_passed_through_transmission_screens"
-                + f"_angle_{fyi_angle:06.2f}.png"
+            file_name_plot = fyi_plot_path(
+                config,
+                f"flux_of_{source_name}_passed_through_transmission_screens"
+                + f"_angle_{fyi_angle:06.2f}.png",
             )
             plot_flux_through_screens(
                 sources_astroph[source_name]["wavel"],
@@ -766,10 +765,10 @@ def pass_through_transmission_screens(
                 ]
                 if polychromatic:
                     transmission_img = transmission_img[idx]
-                file_name_plot = (
-                    fyi_dir
-                    + f"source_transmission_map_triptych_{source_name}"
-                    + f"_angle_{fyi_angle:06.2f}_output_{transmission_screen_name}.png"
+                file_name_plot = fyi_plot_path(
+                    config,
+                    f"source_transmission_map_triptych_{source_name}"
+                    + f"_angle_{fyi_angle:06.2f}_output_{transmission_screen_name}.png",
                 )
                 plot_source_transmission_triptych(
                     source_img,
@@ -789,8 +788,8 @@ def pass_through_transmission_screens(
             )
             for source_name in sources_to_include
         }
-        file_name_plot = (
-            output_dir(config, FYI) + "photoelectrons_all_sources_pre_aperture.png"
+        file_name_plot = fyi_plot_path(
+            config, "photoelectrons_all_sources_pre_aperture.png"
         )
         plot_pre_aperture_all_sources(flux_by_source, config, file_name_plot)
 

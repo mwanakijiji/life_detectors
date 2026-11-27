@@ -621,9 +621,10 @@ def _independent_adu_from_readouts(instr, sources_to_include, file_name):
     """Sum per-source spectra box-summed from the readout FITS (production path)."""
     instr.expose_plus_detector_effects()
     instr.write_detector_readouts(file_name)
+    instr.write_true_readouts(angle_deg=0.0, qe=1.0)
     instr.extract_spectra_from_readouts()
     total_adu = 0.0 * u.adu
-    for spectra in instr.extracted_spectra_adu.values():
+    for spectra in instr.subsidiary_spectra_adu.values():
         for source_name in sources_to_include:
             if source_name in spectra:
                 total_adu += np.sum(spectra[source_name])
@@ -982,10 +983,10 @@ class TestRunSingleCalculation:
                 assert channel.readout_frames == []
                 assert channel.extracted_error_adu is None
                 assert channel.extracted_vark_adu2 is None
-                assert channel.extracted_spectra_adu == {}
+                assert channel.subsidiary_spectra_adu == {}
                 channel.astroph_signal["filled"] = angle_deg
                 channel.readout_frames.append(angle_deg)
-                channel.extracted_spectra_adu["filled"] = angle_deg
+                channel.subsidiary_spectra_adu["filled"] = angle_deg
             return np.ones((6, 3, 3))
 
         mock_instrument.generate_instrument_transmission.side_effect = (
@@ -1017,18 +1018,20 @@ class TestRunSingleCalculation:
         ]
         # one full-frame example (first angle only), plus a cutout at every angle
         assert written == [
-            (save_dir + "readouts_full_example_qe_0.70.fits", False),
-            (save_dir + "readouts_angle_000.00_qe_0.70.fits", True),
-            (save_dir + "readouts_angle_180.00_qe_0.70.fits", True),
+            (save_dir + "perfect_astro_sig_readout_full_example_qe_0.70.fits", False),
+            (save_dir + "perfect_astro_sig_readout_angle_000.00_qe_0.70.fits", True),
+            (save_dir + "perfect_astro_sig_readout_angle_180.00_qe_0.70.fits", True),
         ]
+        # and the true readouts at every angle
+        assert mock_instrument.write_true_readouts.call_count == 2
         mock_assemble.assert_called_once()
         assert mock_assemble.call_args.kwargs["qe"] == 0.7
         assert mock_assemble.call_args.kwargs["read_dir"] == save_dir
         record_kwargs = mock_record_info.call_args.kwargs
         assert record_kwargs["t_frame"] == 10.0 * u.s
         assert (
-            record_kwargs["extracted_spectra_adu"]
-            is mock_instrument.extracted_spectra_adu
+            record_kwargs["subsidiary_spectra_adu"]
+            is mock_instrument.subsidiary_spectra_adu
         )
         assert angles_seen == [
             (expected_angles[0], "output_1_bright", expected_angles[0]),

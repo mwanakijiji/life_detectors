@@ -201,7 +201,7 @@ def column_wavelengths(solution: WavelSolution, x0: int, n_x: int) -> dict:
 
 
 def apply_wavel_solution(
-    extracted_spectra_adu: Dict[str, Dict[str, u.Quantity]],
+    subsidiary_spectra_adu: Dict[str, Dict[str, u.Quantity]],
     solution: WavelSolution,
     extracted_errors_adu: Dict[str, Dict[str, u.Quantity]] | None = None,
     x_col_pix: Dict[str, np.ndarray] | None = None,
@@ -211,7 +211,7 @@ def apply_wavel_solution(
     column gets the wavelength interpolated at its centre and edges (wavel_at_x).
 
     Args:
-        extracted_spectra_adu: {channel: {component: (n_dc, n_readouts, n_cols) ADU}}
+        subsidiary_spectra_adu: {channel: {component: (n_dc, n_readouts, n_cols) ADU}}
         solution: the wavelength solution (per-column wavelengths, plus the bins)
         extracted_errors_adu: optional {channel: {"error": (n_dc, n_readouts,
             n_cols) ADU, ...}} (Sharp & Birchall only)
@@ -244,7 +244,7 @@ def apply_wavel_solution(
         "x_hi_pix": solution.x_hi,
     }
     out: Dict[str, dict] = {}
-    for channel_name, spectra in extracted_spectra_adu.items():
+    for channel_name, spectra in subsidiary_spectra_adu.items():
         if channel_name not in x_col_pix:
             raise ValueError(
                 f"No column positions (x_col_pix) given for channel {channel_name}"
@@ -278,3 +278,82 @@ def apply_wavel_solution(
             "bins": bins,
         }
     return out
+
+
+def rebin_columns_to_wavel_bins(
+    values: np.ndarray,
+    col_lo: np.ndarray,
+    col_hi: np.ndarray,
+    bin_lo: np.ndarray,
+    bin_hi: np.ndarray,
+    error: np.ndarray | None = None,
+    min_coverage: float = 1.0 - 1e-6,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """
+    Flux-conserving rebinning of per-column counts into wavelength bins.
+
+    Each column j's counts are taken to be spread uniformly in wavelength over its
+    span [col_lo_j, col_hi_j] (the wavelengths at its x edges). Bin b gets the
+    fraction of each column that falls inside [bin_lo_b, bin_hi_b]:
+
+        W[b, j] = overlap([bin_lo_b, bin_hi_b], [col_lo_j, col_hi_j]) / (col_hi_j - col_lo_j)
+        binned[..., b] = sum_j W[b, j] values[..., j]
+
+    Errors are propagated as sqrt(sum_j W[b, j]^2 error[..., j]^2), neglecting
+    correlations between neighbouring columns.
+
+    Args:
+        values: (..., n_cols) counts per column (plain array, any unit)
+        col_lo, col_hi: (n_cols,) wavelengths of each column's edges (either order;
+            NaN columns, e.g. off the trace, get zero weight)
+        bin_lo, bin_hi: (n_bins,) wavelength-bin edges, same unit as col_lo/col_hi
+        error: optional (..., n_cols) 1-sigma per column
+        min_coverage: bins whose wavelength range is covered by columns to less than
+            this fraction are set to NaN
+
+    Returns:
+        (binned (..., n_bins), binned_error (..., n_bins) or None, coverage (n_bins,))
+    """
+    col_lo = np.asarray(col_lo, dtype=float)
+    col_hi = np.asarray(col_hi, dtype=float)
+    lo = np.fmin(col_lo, col_hi)
+    hi = np.fmax(col_lo, col_hi)
+    valid = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
+    lo = np.where(valid, lo, 0.0)
+    hi = np.where(valid, hi, 0.0)
+    bin_lo = np.asarray(bin_lo, dtype=float)
+    bin_hi = np.asarray(bin_hi, dtype=float)
+
+    # (n_bins, n_cols) wavelength overlap of each bin with each column
+    overlap = np.clip(
+        np.minimum(bin_hi[:, None], hi[None, :])
+        - np.maximum(bin_lo[:, None], lo[None, :]),
+        0.0,
+        None,
+    )
+    overlap[:, ~valid] = 0.0
+    span = np.where(valid, hi - lo, 1.0)
+    weights = overlap / span[None, :]
+    coverage = overlap.sum(axis=1) / (bin_hi - bin_lo)
+
+    values = np.asarray(values, dtype=float)
+    # NaN columns carry zero weight; keep their NaNs from poisoning the sums
+    binned = np.where(valid, values, 0.0) @ weights.T
+    binned_error = None
+    if error is not None:
+        error = np.asarray(error, dtype=float)
+        binned_error = np.sqrt(np.where(valid, error, 0.0) ** 2 @ (weights**2).T)
+
+    short = coverage < min_coverage
+    if np.any(short):
+        logger.warning(
+            "%d of %d wavelength bins are not fully covered by extracted columns "
+            "(min coverage %.3f); setting them to NaN",
+            int(short.sum()),
+            short.size,
+            float(coverage.min()),
+        )
+        binned[..., short] = np.nan
+        if binned_error is not None:
+            binned_error[..., short] = np.nan
+    return binned, binned_error, coverage

@@ -86,6 +86,7 @@ from modules.utils.helpers.output_dirs import (
     assert_no_previous_outputs,
     make_run_root,
     output_dir,
+    with_timestamp_prefix,
 )
 from modules.utils.helpers.spectra import (
     compute_collecting_area_m2,
@@ -386,9 +387,15 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         ch.angle_deg = angle_deg
         ch.astroph_signal.clear()
         ch.readout_frames.clear()
-        ch.extracted_spectra_adu.clear()
+        ch.subsidiary_spectra_adu.clear()
+        ch.extracted_spectra_adu = {}
         ch.extracted_error_adu = None
         ch.extracted_vark_adu2 = None
+        ch.sim_truth_adu = {}
+        ch.extracted_readout_adu = None
+    instrument_dep_terms.true_readout_file_names = {}
+    instrument_dep_terms.subsidiary_spectra_adu = {}
+    instrument_dep_terms.extracted_spectra_adu = {}
     for effect in instrument_dep_terms.detector_effects:
         # ( clears per-angle effect state, e.g. persistence; nothing written )
         effect.reset()
@@ -534,7 +541,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         # ( writes the full detector frames (first angle only); HDUs CH1BR,
         #   CH2BR, CH3DK, CH4DK, each (n_components, n_readouts, ny, nx) in
         #   ADU; header COMP0.., GAIN, TFRAME, ANGLE, QE )
-        # FYI out: {int}readouts_full_example_qe_<qe>.fits;
+        # FYI out: {int}perfect_astro_sig_readout_full_example_qe_<qe>.fits;
         #          log "Wrote detector readouts to ..." (+ size, below)
         instrument_dep_terms.write_detector_readouts(
             full_example_file_name, header_cards=header_cards, cutout=False
@@ -558,15 +565,29 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         angle_deg, qe
     )
     logger.info(
-        "Writing detector readout cutouts to %s ...", readouts_file_name
+        "Writing per-source (perfect, for checking) detector readout cutouts to %s ...",
+        readouts_file_name,
     )
     # ( same as above, but only the trace's bounding box plus [detector]
-    #   buffer_footprint (header Y0, X0, BUFFY, BUFFX, FULLNY, FULLNX);
-    #   remembered as the file the extraction reads )
-    # FYI out: {int}readouts_angle_<angle>_qe_<qe>.fits;
-    #          log "Wrote detector readouts to ..."
+    #   buffer_footprint (header Y0, X0, BUFFY, BUFFX, FULLNY, FULLNX); each source
+    #   in its own noiseless frame (header PERFECT = True): for checking, NOT what
+    #   a detector readout looks like; remembered as the file the extraction reads )
+    # FYI out: {int}perfect_astro_sig_readout_angle_<angle>_qe_<qe>.fits;
+    #          log "Wrote per-source (perfect, noiseless; for checking only) ..."
     instrument_dep_terms.write_detector_readouts(
         readouts_file_name, header_cards=header_cards, cutout=True
+    )
+
+    # the true readout of each channel: all ADU contributions summed, as a detector
+    # records it (no noise or dark current yet); the extraction also extracts these
+    # ( one cutout FITS per channel, PRIMARY (n_readouts, ny, nx) ADU, header
+    #   TRUERDT = True, same Y0/X0 geometry as the per-source file )
+    # FYI out: {int}true_readout_angle_<angle>_qe_<qe>_<CH1BR|CH2BR|CH3DK|CH4DK>.fits;
+    #          log "Wrote true readout (<channel>) to ...";
+    #          plot only: {fyi}<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png
+    #          (one panel per channel, readout 0, log colour scale)
+    instrument_dep_terms.write_true_readouts(
+        angle_deg, qe, header_cards=header_cards, plot=plot
     )
     ipdb.set_trace()
 
@@ -575,8 +596,11 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     logger.info("Extracting spectra from detector readouts ...")
     # ( reads the cutout FITS back and extracts, per channel and component,
     #   spectra of shape (n_dc, n_readouts, n_bins) in ADU, one slice per
-    #   [detector] dark-current value; sets extracted_spectra_adu, and (S&B
-    #   only) extracted_errors_adu = {"error", "vark"};
+    #   [detector] dark-current value; sets subsidiary_spectra_adu, and (S&B
+    #   only) extracted_errors_adu = {"error", "vark"}; sets
+    #   extracted_spectra_adu[channel] = {"per_column", "binned"}: the true
+    #   readout's spectrum per detector column and rebinned into the
+    #   wavelength bins;
     #   then reads the wavelength solution (first angle only; [extraction]
     #   file_name_wavel_solution_read, else file_name_wavel_solution_write)
     #   and sets extracted_spectra_wavel[channel] = {"wavel", "wavel_lo",
@@ -589,9 +613,14 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #          log "Read wavelength solution (<n> bins, ...) from ..." (or
     #          WARNING "Wavelength solution file ... not found" -> channel
     #          bins used);
-    #          plot only: {fyi}extracted_spectra_angle_<angle>.png (one
-    #          panel per channel: each component + total vs. wavelength, first
-    #          readout and DC value, 1-sigma band for S&B)
+    #          plot only: {fyi}<YYYYMMDDHHMMSS>_extracted_spectra_angle_<angle>.png
+    #          (first readout and DC value; three blocks of one panel per channel:
+    #          SIM per-source truth (column sums of the per-source frames), SIM
+    #          per-source extraction, and EXTRACTED from the true readout with its
+    #          1-sigma band for S&B);
+    #          plot only: {fyi}<YYYYMMDDHHMMSS>_extracted_spectra_column_vs_binned
+    #          _angle_<angle>.png (one panel per channel: the true readout's
+    #          spectrum per column and binned, overplotted in ADU / um)
     instrument_dep_terms.extract_spectra_from_readouts(plot=plot)
     ipdb.set_trace()
 
@@ -601,8 +630,10 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #   with dc_rates, bin geometry (npix, center, width, edges), the
     #   wavelength solution used (x_start_pix, x_end_pix, wavel_per_column;
     #   attr wavel_solution_file), <channel>/<component> (n_dc, n_read,
-    #   n_bins) in ADU, __error_total, __vark_total, and the same in electrons
-    #   under <channel>/__electrons/ )
+    #   n_bins) in ADU, __error_total, __vark_total, the true readout's
+    #   spectrum (__extracted_adu per column, __extracted_binned_adu and
+    #   __extracted_binned_error_adu per wavelength bin), and the same in
+    #   electrons under <channel>/__electrons/ )
     # FYI out: {int}angle_<angle>_qe_<qe>.hdf5;
     #          log "Recorded angle ...: extracted spectra in <file>:<group>"
     record_info_at_angle_and_qe(
@@ -611,6 +642,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         output_channels=instrument_dep_terms.output_channels,
         save_dir=save_dir,
         t_frame=float(config["observation"]["t_int_frame"]) * u.second,
+        subsidiary_spectra_adu=instrument_dep_terms.subsidiary_spectra_adu,
         extracted_spectra_adu=instrument_dep_terms.extracted_spectra_adu,
         extracted_errors_adu=instrument_dep_terms.extracted_errors_adu,
         extraction_method=instrument_dep_terms.extraction_method,
@@ -1020,8 +1052,9 @@ def run_single_calculation(
         logger.info(
             "Detector outputs for QE %.2f under %s:\n"
             "  intermediate (readouts, angle HDF5, ...): %s\n"
-            "    full-frame example readouts: %s\n"
-            "    readout cutouts (one per angle): %s\n"
+            "    full-frame per-source example readouts: %s\n"
+            "    per-source readout cutouts, for checking (one per angle): %s\n"
+            "    true readout cutouts (one per angle and channel): %s\n"
             "  counts-vs-time products (cubes, 2D plots): %s\n"
             "    extracted-spectra cubes: %s",
             qe,
@@ -1032,7 +1065,8 @@ def run_single_calculation(
                 if run_limits["write_full_frame_example"]
                 else "(not written)"
             ),
-            "readouts_angle_*_qe_" + f"{qe:04.2f}.fits",
+            "perfect_astro_sig_readout_angle_*_qe_" + f"{qe:04.2f}.fits",
+            "true_readout_angle_*_qe_" + f"{qe:04.2f}_<channel>.fits",
             output_dir(config, COUNTS_TIME),
             ", ".join(os.path.basename(f) for f in cube_file_names) or "none",
         )
@@ -1297,7 +1331,8 @@ def parameter_sweep(
             )
             # the population plot goes in the run's fyi_plots/ (file name from the
             # population config)
-            fyi_plot_path = (
+            # (file name prefixed with YYYYMMDDHHMMSS_, like all FYI plots)
+            fyi_plot_path = with_timestamp_prefix(
                 output_dir({"dirs": {"save_s2n_data_unique_dir": output_root}}, FYI)
                 + fyi_plot_name
                 if output_root

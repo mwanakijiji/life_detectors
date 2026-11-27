@@ -8,7 +8,7 @@ import astropy.units as u
 import numpy as np
 
 from ...pipeline_registry import pipeline_stage
-from ...utils.helpers.output_dirs import FYI, output_dir
+from ...utils.helpers.output_dirs import fyi_plot_path
 from ...utils.helpers.spectra import compute_collecting_area_m2
 from ...utils.types import ConfigLike
 from ...viz.aperture import (
@@ -102,7 +102,6 @@ def pass_through_aperture(
 
     # overplot all the sources
     if plot:  # pragma: no cover
-        save_dir = output_dir(config, FYI)
 
         def _flux_by_source_for_cube(
             cube_key: str,
@@ -123,8 +122,9 @@ def pass_through_aperture(
                 output_name,
                 "Post-screen, pre-aperture flux (all sources)",
                 config,
-                save_dir
-                + f"flux_all_sources_post_screen_pre_aperture_{output_name}.png",
+                fyi_plot_path(
+                    config, f"flux_all_sources_post_screen_pre_aperture_{output_name}.png"
+                ),
             )
             plot_integrated_flux_by_output(
                 _flux_by_source_for_cube(
@@ -133,8 +133,10 @@ def pass_through_aperture(
                 output_name,
                 "Post-screen, post-aperture flux (all sources)",
                 config,
-                save_dir
-                + f"flux_all_sources_post_screen_post_aperture_{output_name}.png",
+                fyi_plot_path(
+                    config,
+                    f"flux_all_sources_post_screen_post_aperture_{output_name}.png",
+                ),
             )
             plot_poster_post_aperture_flux(
                 _flux_by_source_for_cube(
@@ -142,7 +144,7 @@ def pass_through_aperture(
                 ),
                 output_name,
                 config,
-                save_dir + f"poster_post_aperture_flux_{output_name}.pdf",
+                fyi_plot_path(config, f"poster_post_aperture_flux_{output_name}.pdf"),
             )
 
     logging.info("Passed astrophysical flux through telescope aperture...")
@@ -223,7 +225,7 @@ def pass_from_aperture_to_detector(
             _sky_integrated_spectra_by_output(prop_dict, output_names),
             background_names=[bg.name for bg in instrument_backgrounds],
             config=config,
-            out_path=output_dir(config, FYI) + f"beam_to_detector{angle_tag}.png",
+            out_path=fyi_plot_path(config, f"beam_to_detector{angle_tag}.png"),
             angle_deg=angle_deg,
         )
 

@@ -67,7 +67,7 @@ def _write_angle_files(
             output_channels=output_channels,
             save_dir=save_dir,
             t_frame=T_FRAME * u.s,
-            extracted_spectra_adu=extracted,
+            subsidiary_spectra_adu=extracted,
             extracted_errors_adu=errors if with_errors else None,
             extraction_method="sharp_birchall" if with_errors else "box_sum",
             wavel_solution=solution,

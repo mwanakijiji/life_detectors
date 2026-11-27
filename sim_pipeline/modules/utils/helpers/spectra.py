@@ -17,7 +17,7 @@ from astropy.modeling.physical_models import BlackBody
 
 from ...viz.spectra import plot_luminosity_and_flux, plot_zodiacal_emission_2d
 from ..types import ConfigLike
-from .output_dirs import FYI, INTERMEDIATE, output_dir
+from .output_dirs import INTERMEDIATE, fyi_plot_path, output_dir
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ def generate_star_spectrum(
             luminosity_photons_star,
             flux_star,
             "Star spectrum (no distance correction)",
-            output_dir(config, FYI) + "star_spectrum.png",
+            fyi_plot_path(config, "star_spectrum.png"),
             log_x=True,
         )
 
@@ -220,7 +220,7 @@ def generate_planet_bb_spectrum(
             luminosity_photons_planet,
             flux_planet,
             "Planet spectrum (no distance correction)",
-            output_dir(config, FYI) + "planet_spectrum.png",
+            fyi_plot_path(config, "planet_spectrum.png"),
             log_x=False,
             xlim=(4.0, 18.5),
         )
@@ -402,7 +402,6 @@ def generate_zodiacal_spectrum(
     I_lambda_los_array_energy = I_lambda_los_array_energy.to(u.W / (u.um * u.m**2))
 
     if plot:  # pragma: no cover
-        save_dir = output_dir(config, FYI)
         # zodiacal emission as fcn of beta and lambda, at three wavelengths
         plot_zodiacal_emission_2d(
             wavelength_um,
@@ -412,7 +411,7 @@ def generate_zodiacal_spectrum(
             beta_lat_grid,
             lambda_rel_lon_los,
             beta_lat_los,
-            save_dir + "zodiacal_emission_2d.png",
+            fyi_plot_path(config, "zodiacal_emission_2d.png"),
         )
         # spectrum of zodiacal light along the line-of-sight
         plot_luminosity_and_flux(
@@ -421,7 +420,7 @@ def generate_zodiacal_spectrum(
             I_lambda_los_array_energy,
             "Zodiacal spectrum (no distance correction)\n"
             rf"$\lambda_{{\rm rel}}$={lambda_rel_lon_los}, $\beta$={beta_lat_los}",
-            save_dir + "zodiacal_spectrum_los.png",
+            fyi_plot_path(config, "zodiacal_spectrum_los.png"),
             log_x=True,
         )
 
@@ -612,7 +611,7 @@ def generate_exozodiacal_spectrum(
             luminosity_photons_exozodi_disk,
             luminosity_energy_disk_lambda,
             "Exozodiacal disk spectrum (no distance correction)",
-            output_dir(config, FYI) + "exozodiacal_spectrum.png",
+            fyi_plot_path(config, "exozodiacal_spectrum.png"),
             log_x=False,
         )
 

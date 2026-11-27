@@ -47,21 +47,38 @@ def format_angle_qe_hdf5_name(angle_deg: float, qe: float) -> str:
     )
 
 
+# prefix of the per-source readout FITS: each source in its own noiseless frame, for
+# checking only (not what a detector readout looks like)
+PERFECT_READOUT_PREFIX = "perfect_astro_sig_readout_"
+# prefix of the true readout FITS: all ADU contributions summed, one file per channel
+TRUE_READOUT_PREFIX = "true_readout_"
+
+
 def format_angle_qe_fits_readouts_name(angle_deg: float, qe: float) -> str:
-    """Return ``readouts_angle_{angle}_qe_{qe}.fits``
-    (same formatting as the HDF5 names).
+    """Return ``perfect_astro_sig_readout_angle_{angle}_qe_{qe}.fits``, the per-source
+    (noiseless, one frame per source) readouts, for checking (same formatting as the
+    HDF5 names).
     """
     return (
-        f"readouts_angle_{canonical_angle_deg(angle_deg):06.2f}"
+        f"{PERFECT_READOUT_PREFIX}angle_{canonical_angle_deg(angle_deg):06.2f}"
         f"_qe_{canonical_qe(qe):04.2f}.fits"
     )
 
 
 def format_qe_fits_full_example_name(qe: float) -> str:
-    """Return ``readouts_full_example_qe_{qe}.fits`` (one
-    full-frame example per QE run).
+    """Return ``perfect_astro_sig_readout_full_example_qe_{qe}.fits`` (one full-frame
+    per-source example per QE run).
     """
-    return f"readouts_full_example_qe_{canonical_qe(qe):04.2f}.fits"
+    return f"{PERFECT_READOUT_PREFIX}full_example_qe_{canonical_qe(qe):04.2f}.fits"
+
+
+def format_true_readout_name(angle_deg: float, qe: float, fits_channel: str) -> str:
+    """Return ``true_readout_angle_{angle}_qe_{qe}_{channel}.fits``: the true readout
+    (all ADU contributions summed) of one channel (FITS name, e.g. CH3DK)."""
+    return (
+        f"{TRUE_READOUT_PREFIX}angle_{canonical_angle_deg(angle_deg):06.2f}"
+        f"_qe_{canonical_qe(qe):04.2f}_{fits_channel}.fits"
+    )
 
 
 def format_extracted_cube_name(qe: float, dc_rate: float) -> str:

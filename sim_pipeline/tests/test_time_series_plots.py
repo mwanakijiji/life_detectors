@@ -50,7 +50,7 @@ def cube_files(tmp_path, make_output_channels, make_column_solution):
             output_channels=channels,
             save_dir=str(tmp_path) + "/",
             t_frame=10.0 * u.s,
-            extracted_spectra_adu=extracted,
+            subsidiary_spectra_adu=extracted,
             wavel_solution=solution,
         )
     return assemble_extracted_spectra_cubes(

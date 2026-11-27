@@ -5,6 +5,7 @@
 
 import configparser
 import os
+import re
 from datetime import datetime
 from unittest.mock import patch
 
@@ -18,11 +19,13 @@ from modules.utils.helpers.output_dirs import (
     OUTPUT_SUBDIRS,
     SNR,
     assert_no_previous_outputs,
+    fyi_plot_path,
     make_run_root,
     output_dir,
     previous_outputs_for_qe,
     resolve_in_run_dir,
     run_stamp,
+    with_timestamp_prefix,
 )
 
 NOW = datetime(2026, 11, 5, 14, 30, 12)
@@ -129,3 +132,19 @@ def test_no_new_run_root_when_not_generating_sims(mock_run, tmp_path):
     )
     assert mock_run.call_args.kwargs["output_root"] is None
     assert not base.exists() or not os.listdir(base)
+
+
+def test_fyi_plot_path_has_timestamp_prefix(tmp_path):
+    root = str(tmp_path)
+    path = fyi_plot_path(_config(root), "scene.png")
+    directory, name = os.path.split(path)
+    assert directory == os.path.join(root, "fyi_plots")
+    assert name.endswith("_scene.png")
+    stamp = name[: -len("_scene.png")]
+    assert len(stamp) == 14 and stamp.isdigit()  # YYYYMMDDHHMMSS
+
+
+def test_with_timestamp_prefix_keeps_directory():
+    out = with_timestamp_prefix("/some/dir/plot.png")
+    assert os.path.dirname(out) == "/some/dir"
+    assert re.fullmatch(r"\d{14}_plot\.png", os.path.basename(out))

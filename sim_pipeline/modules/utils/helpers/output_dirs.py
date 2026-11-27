@@ -5,14 +5,16 @@ Every run writes into a fresh tree, so files from previous runs are never mixed 
 
     <[dirs] save_s2n_data_unique_dir>/run_<YYYYMMDDHHMMSS>/   <- run root (new per run)
         [<per-planet folder>/]                            <- planet-population runs
-            fyi_plots/                 FYI / diagnostic plots (only if plotting)
+            fyi_plots/                 FYI / diagnostic plots (only if plotting), each
+                                       named <YYYYMMDDHHMMSS>_<name> (time written)
             intermediate/              intermediate FITS, HDF5 and text files
             products_counts_vs_time/   extracted-spectra cubes and the 2D
                                        counts vs. wavelength and time FITS
                                        (always) and plots (if plotting)
             products_snr/              S/N cubes and S/N plots
 
-Writers call ``output_dir(config, kind)``; the run root is
+Writers call ``output_dir(config, kind)`` (FYI plots: ``fyi_plot_path(config, name)``,
+which adds the timestamp prefix); the run root is
 ``config["dirs"]["save_s2n_data_unique_dir"]`` (set to a fresh ``make_run_root`` by
 batch_process), and the subdirectory is created on first use.
 """
@@ -80,6 +82,26 @@ def output_dir(config: ConfigLike, kind: str) -> str:
     path = os.path.join(_root_from_config(config), OUTPUT_SUBDIRS[kind])
     os.makedirs(path, exist_ok=True)
     return path + os.sep
+
+
+def timestamp_prefix() -> str:
+    """The current local time as ``YYYYMMDDHHMMSS_``, the prefix of FYI plot names."""
+    return datetime.now().strftime("%Y%m%d%H%M%S") + "_"
+
+
+def with_timestamp_prefix(path: str) -> str:
+    """``path`` with ``YYYYMMDDHHMMSS_`` (the current time) prefixed to its file
+    name; any directory part is kept."""
+    directory, name = os.path.split(str(path))
+    return os.path.join(directory, timestamp_prefix() + name)
+
+
+def fyi_plot_path(config: ConfigLike, file_name: str) -> str:
+    """
+    Path of an FYI plot in this run's fyi_plots/ directory, its file name prefixed
+    with the time it is written: ``fyi_plots/<YYYYMMDDHHMMSS>_<file_name>``.
+    """
+    return output_dir(config, FYI) + timestamp_prefix() + file_name
 
 
 def resolve_in_run_dir(config: ConfigLike, file_name: str, kind: str) -> str:
