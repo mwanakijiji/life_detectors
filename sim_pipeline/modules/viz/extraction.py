@@ -18,8 +18,8 @@ def _wavel_pixel_transforms(
     entry: dict,
 ) -> Tuple[Callable, Callable] | None:
     """
-    (wavelength um -> detector x pix, detector x pix -> wavelength um) from the bins'
-    wavelength and x edges, interpolating linearly in log(lambda) (as the wavelength
+    (wavelength um -> detector x pix, detector x pix -> wavelength um) from the
+    extracted columns' wavelength and x edges, interpolating linearly in log(lambda) (as the wavelength
     solution does); None if the entry has no x positions.
     """
     x_lo, x_hi = entry.get("x_lo_pix"), entry.get("x_hi_pix")
@@ -43,6 +43,96 @@ def _wavel_pixel_transforms(
     return wavel_to_pix, pix_to_wavel
 
 
+def plot_extraction_profile(profile_info: dict, out_path: str) -> None:
+    """
+    FYI plot of the extraction profile on a readout cutout: the 2D profile (with
+    its dimensions), its cross-section across the trace (pixel weights and the
+    underlying Gaussian), and its cut along the trace.
+
+    Args:
+        profile_info: OutputChannel.extraction_profile ({"profile": (n_y, n_x),
+            "y0", "x0", "center_y", "sigma_y", "method"})
+        out_path: .png path
+    """
+    from scipy.stats import norm
+
+    profile = np.asarray(profile_info["profile"], dtype=float)
+    y0, x0 = int(profile_info["y0"]), int(profile_info["x0"])
+    center_y, sigma_y = float(profile_info["center_y"]), float(profile_info["sigma_y"])
+    n_y, n_x = profile.shape
+    on_trace = profile.sum(axis=0) > 0
+    trace_cols = x0 + np.flatnonzero(on_trace)
+    rows = y0 + np.arange(n_y)
+    cross_section = profile[:, np.flatnonzero(on_trace)[0]] if on_trace.any() else profile[:, 0]
+    i_peak_row = int(np.argmax(cross_section))
+
+    fig = plt.figure(figsize=(16, 9))
+    grid = fig.add_gridspec(2, 2, height_ratios=[1.0, 1.0], width_ratios=[1.0, 1.6])
+
+    # 2D profile on the cutout, in full-frame pixel coordinates
+    ax_img = fig.add_subplot(grid[0, :])
+    im = ax_img.imshow(
+        profile,
+        origin="lower",
+        aspect="auto",
+        extent=[x0, x0 + n_x, y0, y0 + n_y],
+        cmap="viridis",
+        interpolation="nearest",
+    )
+    for y_line, style in ((center_y, "-"), (center_y - sigma_y, ":"), (center_y + sigma_y, ":")):
+        ax_img.axhline(y_line, color="w", ls=style, lw=1)
+    fig.colorbar(im, ax=ax_img, fraction=0.03, pad=0.01, label="profile weight")
+    ax_img.set_xlabel("Detector x (pixel; column k spans k to k+1)")
+    ax_img.set_ylabel("Detector y (row)")
+    ax_img.set_title(
+        f"Extraction profile on the readout cutout: {n_y} rows x {n_x} columns "
+        f"(y {y0}..{y0 + n_y - 1}, x {x0}..{x0 + n_x - 1}); "
+        f"on-trace columns {trace_cols.min()}..{trace_cols.max()} ({trace_cols.size})"
+        if trace_cols.size
+        else f"Extraction profile on the readout cutout: {n_y} x {n_x} (no on-trace columns)",
+        fontsize=11,
+    )
+
+    # cross-section across the trace (y)
+    ax_y = fig.add_subplot(grid[1, 0])
+    ax_y.bar(rows + 0.5, cross_section, width=1.0, color="C0", alpha=0.5, edgecolor="C0",
+             label="pixel weight (Gaussian integrated over the row)")
+    y_fine = np.linspace(y0, y0 + n_y, 1000)
+    ax_y.plot(y_fine, norm.pdf(y_fine, center_y, sigma_y), color="k", lw=1.2,
+              label="Gaussian density (per pix)")
+    ax_y.axvline(center_y, color="k", ls="--", lw=0.8)
+    ax_y.set_xlabel("Detector y (row k spans k to k+1)")
+    ax_y.set_ylabel("weight")
+    ax_y.set_title(
+        f"Cross-section across the trace: centre y = {center_y:g}, sigma = {sigma_y:g} "
+        f"pix (FWHM {2.3548 * sigma_y:.3g} pix)",
+        fontsize=10,
+    )
+    ax_y.legend(fontsize=8, loc="upper right")
+    ax_y.grid(alpha=0.3)
+
+    # cut along the trace (x), at the row with the largest weight
+    ax_x = fig.add_subplot(grid[1, 1])
+    ax_x.step(x0 + np.arange(n_x) + 0.5, profile[i_peak_row], where="mid", color="C1")
+    ax_x.set_xlabel("Detector x (pixel; column k spans k to k+1)")
+    ax_x.set_ylabel("weight")
+    ax_x.set_title(
+        f"Cut along the trace at row {rows[i_peak_row]} (constant on the trace; 0 off it)",
+        fontsize=10,
+    )
+    ax_x.grid(alpha=0.3)
+
+    fig.suptitle(
+        f"Extended Gaussian extraction profile ({profile_info.get('method', '')}); "
+        "normalized to 1 down each on-trace column",
+        fontsize=12,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    logger.info("Saved extraction profile plot to %s", out_path)
+
+
 def plot_extracted_spectra(
     spectra_with_wavel: Dict[str, dict],
     config: ConfigLike,
@@ -54,10 +144,10 @@ def plot_extracted_spectra(
     i_readout: int = 0,
 ) -> None:
     """
-    One panel per output channel: the extracted spectrum (ADU per wavelength bin, one
+    One panel per output channel: the extracted spectrum (ADU per detector column, one
     readout) against wavelength from the wavelength solution, per component (thin
     lines) and summed over components (black), with the 1-sigma band of the total if
-    the extraction gave errors. If the wavelength solution has the bins' detector x
+    the extraction gave errors. If the entries have the columns' detector x
     positions, a secondary (top) axis gives the pixel column along the spectrum.
 
     Args:
@@ -135,7 +225,7 @@ def plot_extracted_spectra(
             ax.set_title(channel_name, fontsize=14, pad=28)
         else:
             ax.set_title(channel_name, fontsize=14)
-        ax.set_ylabel("ADU per wavelength bin (one readout)")
+        ax.set_ylabel("ADU per detector column (one readout)")
         ax.grid(alpha=0.3)
         ax.legend(fontsize=9, loc="best")
     for ax in axes[-1]:

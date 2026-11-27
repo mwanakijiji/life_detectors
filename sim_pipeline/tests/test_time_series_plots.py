@@ -27,9 +27,10 @@ GAIN = 2.0
 
 
 @pytest.fixture
-def cube_files(tmp_path, make_output_channels):
+def cube_files(tmp_path, make_output_channels, make_column_solution):
     """Three angles x two readouts; star counts depend on channel and angle."""
     channels = make_output_channels(n_bins=N_BINS, gain=GAIN)
+    solution = make_column_solution(N_BINS)
     for channel in channels.values():
         channel.detector.dark_current_rate_e_pix_sec = (
             np.array([0.0, 0.5]) * u.electron / (u.pix * u.s)
@@ -50,6 +51,7 @@ def cube_files(tmp_path, make_output_channels):
             save_dir=str(tmp_path) + "/",
             t_frame=10.0 * u.s,
             extracted_spectra_adu=extracted,
+            wavel_solution=solution,
         )
     return assemble_extracted_spectra_cubes(
         read_dir=str(tmp_path) + "/", qe=0.7, save_dir=str(tmp_path) + "/"
@@ -72,6 +74,9 @@ def test_read_extracted_cube(cube_files):
     assert cube["n_angles"] == 3 and cube["n_readouts_per_angle"] == N_READ
     np.testing.assert_allclose(cube["angle_deg"], np.repeat(ANGLES, N_READ))
     np.testing.assert_allclose(cube["wavel_hi"][:-1], cube["wavel_lo"][1:])
+    # per-column axis, plus the solution's bins for resampling
+    assert cube["x_col_pix"].shape == (N_BINS,)
+    np.testing.assert_allclose(cube["bins"]["wavel_lo"], [4.9, 5.5])
     # star in channel 3 at angle index 1 (first readout of that angle) = 10 * 3 + 1
     np.testing.assert_allclose(cube["components_adu"]["star"][:, N_READ, 2], 31.0)
 

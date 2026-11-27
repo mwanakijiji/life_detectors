@@ -1,4 +1,5 @@
-"""Assemble per-angle extracted spectra into (wavelength, readout, channel) cubes."""
+"""Assemble per-angle extracted spectra into (wavelength = detector column, readout,
+channel) cubes."""
 
 from __future__ import annotations
 
@@ -14,7 +15,15 @@ from astropy.io import fits
 from astropy.table import Table
 
 from ...pipeline_registry import pipeline_stage
-from ...utils.helpers.hdf5_io import ERROR_TOTAL_KEY, _extracted_group_name
+from ...utils.helpers.hdf5_io import (
+    BIN_WAVEL_CEN_KEY,
+    BIN_WAVEL_HI_KEY,
+    BIN_WAVEL_LO_KEY,
+    ERROR_TOTAL_KEY,
+    X_END_KEY,
+    X_START_KEY,
+    _extracted_group_name,
+)
 from ...utils.helpers.keys import (
     canonical_dc_rate,
     canonical_qe,
@@ -41,13 +50,17 @@ def assemble_extracted_spectra_cubes(
     Readout axis: angle_index * n_readouts_per_angle + readout_index, angles sorted.
 
     Each file ``extracted_cube_qe_{qe}_dc_{dc}.fits`` holds:
-        PRIMARY      total counts, numpy shape (n_bins, n_readouts_total, n_channels),
+        PRIMARY      total counts, numpy shape (n_cols, n_readouts_total, n_channels),
         ADU
         <component>  one image HDU per component (each source, instrum_systematics,
                      dark_current), same shape
         ERROR        1-sigma on the total, same shape, ADU (Sharp & Birchall extraction
         only)
-        WAVELENGTH   table: center, width, lower_edge, upper_edge (um), npix
+        WAVELENGTH   table, one row per detector column (the wavelength axis):
+                     x_col_pix (pix), center, width, lower_edge, upper_edge (um), npix
+        BINS         table: the wavelength solution's bins, wavel_lo, wavel_cen,
+                     wavel_hi (um), x_start_pix, x_end_pix (pix), for resampling the
+                     per-column spectra into bins downstream
         READOUTS     table: angle_deg, angle_index, readout_index
 
     The DC values are the ``dc_rates`` stored in the angle files (one extracted
@@ -81,15 +94,27 @@ def assemble_extracted_spectra_cubes(
         n_read = int(group.attrs["n_readouts"])
         t_frame_s = float(group.attrs["t_frame_s"])
         gain = float(group.attrs["gain_e_per_adu"])
+        # per-column geometry of the spectra's wavelength axis
+        x_col_pix = np.asarray(group["x_col_pix"])
         npix = np.asarray(group["npix"])
         center = np.asarray(group["center"])
         width = np.asarray(group["width"])
-        edges = np.asarray(group["edges"])
-    n_bins = len(center)
+        lower_edge = np.asarray(group["lower_edge"])
+        upper_edge = np.asarray(group["upper_edge"])
+        # the wavelength solution's bins (carried along for resampling downstream)
+        bins_table = {
+            "wavel_lo": np.asarray(group[BIN_WAVEL_LO_KEY]),
+            "wavel_cen": np.asarray(group[BIN_WAVEL_CEN_KEY]),
+            "wavel_hi": np.asarray(group[BIN_WAVEL_HI_KEY]),
+        }
+        if X_START_KEY in group and X_END_KEY in group:
+            bins_table["x_start_pix"] = np.asarray(group[X_START_KEY])
+            bins_table["x_end_pix"] = np.asarray(group[X_END_KEY])
+    n_cols = len(center)  # samples along the wavelength axis: detector columns
     n_total = len(hdf5_files) * n_read
 
-    # (n_dc, n_bins, n_readouts_total, n_channels) per component
-    cube_shape = (len(dc_rates), n_bins, n_total, len(channels))
+    # (n_dc, n_cols, n_readouts_total, n_channels) per component
+    cube_shape = (len(dc_rates), n_cols, n_total, len(channels))
     cubes = {comp: np.zeros(cube_shape) for comp in components}
     error = np.zeros(cube_shape) if has_error else None
     angle_deg = np.zeros(n_total)
@@ -107,7 +132,7 @@ def assemble_extracted_spectra_cubes(
                 )
             for i_ch, ch_name in enumerate(channels):
                 for comp in components:
-                    # stored (n_dc, n_readouts, n_bins) -> cube (n_dc, n_bins,
+                    # stored (n_dc, n_readouts, n_cols) -> cube (n_dc, n_cols,
                     # n_readouts)
                     cubes[comp][:, :, sl, i_ch] = np.swapaxes(
                         np.asarray(group[ch_name][comp]), 1, 2
@@ -123,13 +148,15 @@ def assemble_extracted_spectra_cubes(
     wavelength_hdu = fits.BinTableHDU(
         Table(
             {
+                "x_col_pix": x_col_pix,
                 "center": center,
                 "width": width,
-                "lower_edge": edges[:-1],
-                "upper_edge": edges[1:],
+                "lower_edge": lower_edge,
+                "upper_edge": upper_edge,
                 "npix": npix,
             },
             units={
+                "x_col_pix": "pix",
                 "center": "um",
                 "width": "um",
                 "lower_edge": "um",
@@ -138,6 +165,22 @@ def assemble_extracted_spectra_cubes(
             },
         ),
         name="WAVELENGTH",
+    )
+    wavelength_hdu.header["COMMENT"] = (
+        "One row per extracted detector column (the cube's wavelength axis)"
+    )
+    bins_hdu = fits.BinTableHDU(
+        Table(
+            bins_table,
+            units={
+                key: ("pix" if key.startswith("x_") else "um") for key in bins_table
+            },
+        ),
+        name="BINS",
+    )
+    bins_hdu.header["COMMENT"] = (
+        "Wavelength-solution bins, for resampling the per-column spectra into bins "
+        "(not used by the extraction)"
     )
     readouts_hdu = fits.BinTableHDU(
         Table(
@@ -154,10 +197,10 @@ def assemble_extracted_spectra_cubes(
     written = []
     for i_dc, dc_rate in enumerate(dc_rates):
         dc_rate = canonical_dc_rate(dc_rate)
-        dark_adu = dc_rate * npix * t_frame_s / gain  # (n_bins,)
+        dark_adu = dc_rate * npix * t_frame_s / gain  # (n_cols,)
         components_dc = {comp: cube[i_dc] for comp, cube in cubes.items()}
         components_dc[DARK_CURRENT_KEY] = np.broadcast_to(
-            dark_adu[:, None, None], (n_bins, n_total, len(channels))
+            dark_adu[:, None, None], (n_cols, n_total, len(channels))
         )
         total = sum(components_dc.values())
 
@@ -171,7 +214,7 @@ def assemble_extracted_spectra_cubes(
         header["EXTRACT"] = (extraction_method, "Spectral extraction method")
         header["NREADANG"] = (n_read, "Readouts per angle")
         header["NANGLES"] = (len(hdf5_files), "Number of angles")
-        header["AXISWAVE"] = (3, "FITS axis: wavelength bin (numpy axis 0)")
+        header["AXISWAVE"] = (3, "FITS axis: detector column = wavelength (numpy 0)")
         header["AXISREAD"] = (2, "FITS axis: readout (numpy axis 1)")
         header["AXISCHAN"] = (1, "FITS axis: channel (numpy axis 2)")
         for i_ch, ch_name in enumerate(channels):
@@ -192,7 +235,7 @@ def assemble_extracted_spectra_cubes(
             hdu.header["BUNIT"] = "adu"
             hdu.header["COMMENT"] = "1-sigma uncertainty on the total (PRIMARY)"
             hdus.append(hdu)
-        hdus += [wavelength_hdu.copy(), readouts_hdu.copy()]
+        hdus += [wavelength_hdu.copy(), bins_hdu.copy(), readouts_hdu.copy()]
 
         file_name = os.path.join(save_dir, format_extracted_cube_name(qe, dc_rate))
         fits.HDUList(hdus).writeto(file_name, overwrite=True)
@@ -211,11 +254,17 @@ def read_extracted_cube(file_name: str) -> dict:
     Read an ``extracted_cube_qe_*_dc_*.fits`` file back into arrays.
 
     Returns a dict with:
-        total_adu            (n_bins, n_readouts_total, n_channels) ADU
+        total_adu            (n_cols, n_readouts_total, n_channels) ADU
         components_adu       {component name: same shape, ADU}
         error_adu            same shape, or None (no ERROR HDU)
         channels             FITS channel names in axis-2 order (e.g. "CH1BR")
-        wavel_lo, wavel_cen, wavel_hi   (n_bins,) um
+        wavel_lo, wavel_cen, wavel_hi   (n_cols,) um at each column's lower edge,
+                             centre and upper edge
+        x_col_pix            (n_cols,) detector x of each column's centre
+        npix                 (n_cols,) effective pixels per column
+        bins                 the wavelength solution's bins (for resampling):
+                             {"wavel_lo", "wavel_cen", "wavel_hi": (n_bins,) um, and
+                             "x_start_pix", "x_end_pix": (n_bins,) pix if recorded}
         angle_deg, angle_index, readout_index   (n_readouts_total,)
         gain (e-/ADU), t_frame_s, qe, dc (e-/pix/s), n_angles, n_readouts_per_angle,
         extraction_method, file_name
@@ -228,6 +277,11 @@ def read_extracted_cube(file_name: str) -> dict:
         channels = [header[f"CHAN{i}"] for i in range(n_chan)]
         wavelength = hdul["WAVELENGTH"].data
         readouts = hdul["READOUTS"].data
+        bins = hdul["BINS"].data
+        bins_dict = {
+            name.lower(): np.asarray(bins[name], dtype=float)
+            for name in bins.columns.names
+        }
         return {
             "total_adu": np.asarray(hdul[0].data, dtype=float),
             "components_adu": {
@@ -243,6 +297,9 @@ def read_extracted_cube(file_name: str) -> dict:
             "wavel_lo": np.asarray(wavelength["lower_edge"], dtype=float),
             "wavel_cen": np.asarray(wavelength["center"], dtype=float),
             "wavel_hi": np.asarray(wavelength["upper_edge"], dtype=float),
+            "x_col_pix": np.asarray(wavelength["x_col_pix"], dtype=float),
+            "npix": np.asarray(wavelength["npix"], dtype=float),
+            "bins": bins_dict,
             "angle_deg": np.asarray(readouts["angle_deg"], dtype=float),
             "angle_index": np.asarray(readouts["angle_index"], dtype=int),
             "readout_index": np.asarray(readouts["readout_index"], dtype=int),

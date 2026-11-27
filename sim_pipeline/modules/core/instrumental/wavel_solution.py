@@ -1,5 +1,9 @@
 """Read the spectral wavelength solution (written by DispersionLaw.write_wavel_solution)
-and attach it to extracted spectra."""
+and attach it to extracted spectra.
+
+The extraction is per detector column: each column's wavelength is interpolated from
+the solution's per-column wavelengths (WAVEL_COL). The solution's wavelength bins
+(BINS table) are carried along untouched, for resampling into bins downstream."""
 
 from __future__ import annotations
 
@@ -130,55 +134,147 @@ def read_wavel_solution(file_name: str) -> WavelSolution:
     return solution
 
 
+def wavel_at_x(solution: WavelSolution, x_pix: np.ndarray) -> np.ndarray:
+    """
+    Wavelength (um) at continuous detector x position(s), interpolated from the
+    solution's per-column samples (WAVEL_COL: lambda at x = k + 0.5), linearly in
+    log(lambda). Up to half a pixel beyond the first / last sampled column centre the
+    end slopes are extrapolated (so the outer edges of the end columns have a
+    wavelength); further out, and between unsampled columns, it is NaN.
+
+    Uses only the per-column wavelengths: no knowledge of wavelength-bin edges.
+    """
+    if solution.wavel_col is None:
+        raise ValueError(
+            f"Wavelength solution ({solution.source}) has no per-column wavelengths "
+            "(WAVEL_COL), which the per-column extraction needs"
+        )
+    wavel_col = np.asarray(solution.wavel_col.to_value(u.um), dtype=float)
+    sampled = np.flatnonzero(np.isfinite(wavel_col) & (wavel_col > 0))
+    if sampled.size < 2:
+        raise ValueError(
+            f"Wavelength solution ({solution.source}) has fewer than 2 columns with a "
+            "wavelength"
+        )
+    x_samples = sampled + 0.5  # column centres
+    log_wavel = np.log(wavel_col[sampled])
+
+    x_pix = np.asarray(x_pix, dtype=float)
+    out = np.exp(np.interp(x_pix, x_samples, log_wavel))
+    # linear extrapolation in log(lambda), at most half a pixel past each end
+    slope_lo = (log_wavel[1] - log_wavel[0]) / (x_samples[1] - x_samples[0])
+    slope_hi = (log_wavel[-1] - log_wavel[-2]) / (x_samples[-1] - x_samples[-2])
+    below = x_pix < x_samples[0]
+    above = x_pix > x_samples[-1]
+    out = np.where(
+        below, np.exp(log_wavel[0] + slope_lo * (x_pix - x_samples[0])), out
+    )
+    out = np.where(
+        above, np.exp(log_wavel[-1] + slope_hi * (x_pix - x_samples[-1])), out
+    )
+    out = np.where(
+        (x_pix < x_samples[0] - 0.5) | (x_pix > x_samples[-1] + 0.5), np.nan, out
+    )
+    return out
+
+
+def column_wavelengths(solution: WavelSolution, x0: int, n_x: int) -> dict:
+    """
+    Wavelengths of the detector columns x0 .. x0 + n_x - 1 (e.g. of a readout cutout),
+    interpolated from the solution's per-column wavelengths (see wavel_at_x).
+
+    Returns:
+        {"x_col_pix":  (n_x,) column centres x0 + j + 0.5 (continuous pix),
+         "wavel_cen":  (n_x,) um at the column centre (NaN off the trace),
+         "wavel_lo", "wavel_hi":  (n_x,) um at the column's edges x and x + 1,
+         "on_trace":   (n_x,) bool, True where the column centre has a wavelength}
+    """
+    x_lo = x0 + np.arange(n_x, dtype=float)
+    wavel_cen = wavel_at_x(solution, x_lo + 0.5)
+    return {
+        "x_col_pix": x_lo + 0.5,
+        "wavel_cen": wavel_cen,
+        "wavel_lo": wavel_at_x(solution, x_lo),
+        "wavel_hi": wavel_at_x(solution, x_lo + 1.0),
+        "on_trace": np.isfinite(wavel_cen),
+    }
+
+
 def apply_wavel_solution(
     extracted_spectra_adu: Dict[str, Dict[str, u.Quantity]],
     solution: WavelSolution,
     extracted_errors_adu: Dict[str, Dict[str, u.Quantity]] | None = None,
+    x_col_pix: Dict[str, np.ndarray] | None = None,
 ) -> Dict[str, dict]:
     """
-    Put the extracted spectra on the wavelength solution.
+    Put the per-column extracted spectra on the wavelength solution: each detector
+    column gets the wavelength interpolated at its centre and edges (wavel_at_x).
 
     Args:
-        extracted_spectra_adu: {channel: {component: (n_dc, n_readouts, n_bins) ADU}}
-        solution: wavelength of each bin
+        extracted_spectra_adu: {channel: {component: (n_dc, n_readouts, n_cols) ADU}}
+        solution: the wavelength solution (per-column wavelengths, plus the bins)
         extracted_errors_adu: optional {channel: {"error": (n_dc, n_readouts,
-            n_bins) ADU, ...}} (Sharp & Birchall only)
+            n_cols) ADU, ...}} (Sharp & Birchall only)
+        x_col_pix: {channel: (n_cols,) detector x of each extracted column's centre}
 
     Returns:
         {channel: {
-            "wavel", "wavel_lo", "wavel_hi", "width": (n_bins,) um,
-            "x_lo_pix", "x_hi_pix": (n_bins,) detector x of each bin's ends, or None,
-            "spectra_adu": {component: (n_dc, n_readouts, n_bins) ADU per bin},
-            "spectra_adu_per_um": {component: same / bin width, ADU / um},
+            "x_col_pix": (n_cols,) column centres (pix),
+            "wavel", "wavel_lo", "wavel_hi", "width": (n_cols,) um, at each column's
+                centre and edges (lo/hi at x and x + 1) and hi - lo,
+            "x_lo_pix", "x_hi_pix": (n_cols,) pix, each column's edges x and x + 1,
+            "spectra_adu": {component: (n_dc, n_readouts, n_cols) ADU per column},
+            "spectra_adu_per_um": {component: same / column width, ADU / um},
             "error_adu", "error_adu_per_um": total-spectrum 1-sigma, or None,
+            "bins": the solution's wavelength bins, for resampling downstream (not
+                used by the extraction): {"wavel_lo", "wavel_cen", "wavel_hi",
+                "width": (n_bins,) um, "x_lo_pix", "x_hi_pix": (n_bins,) pix or None},
         }}
 
-    Raises ValueError if a channel's number of bins differs from the solution's.
+    Raises ValueError if a channel's number of columns differs from its x_col_pix.
     """
     extracted_errors_adu = extracted_errors_adu or {}
+    x_col_pix = x_col_pix or {}
+    bins = {
+        "wavel_lo": solution.wavel_lo,
+        "wavel_cen": solution.wavel_cen,
+        "wavel_hi": solution.wavel_hi,
+        "width": solution.width,
+        "x_lo_pix": solution.x_lo,
+        "x_hi_pix": solution.x_hi,
+    }
     out: Dict[str, dict] = {}
     for channel_name, spectra in extracted_spectra_adu.items():
+        if channel_name not in x_col_pix:
+            raise ValueError(
+                f"No column positions (x_col_pix) given for channel {channel_name}"
+            )
+        x_cen = np.asarray(x_col_pix[channel_name], dtype=float)
         for component, spectrum in spectra.items():
-            if spectrum.shape[-1] != solution.n_bins:
+            if spectrum.shape[-1] != x_cen.size:
                 raise ValueError(
-                    f"{channel_name}/{component} has {spectrum.shape[-1]} wavelength "
-                    f"bins, but the wavelength solution ({solution.source}) has "
-                    f"{solution.n_bins}"
+                    f"{channel_name}/{component} has {spectrum.shape[-1]} columns, but "
+                    f"{x_cen.size} column positions were given"
                 )
+        wavel_cen = wavel_at_x(solution, x_cen) * u.um
+        wavel_lo = wavel_at_x(solution, x_cen - 0.5) * u.um
+        wavel_hi = wavel_at_x(solution, x_cen + 0.5) * u.um
+        width = wavel_hi - wavel_lo
         error = extracted_errors_adu.get(channel_name, {}).get("error")
         out[channel_name] = {
-            "wavel": solution.wavel_cen,
-            "wavel_lo": solution.wavel_lo,
-            "wavel_hi": solution.wavel_hi,
-            "width": solution.width,
-            "x_lo_pix": solution.x_lo,
-            "x_hi_pix": solution.x_hi,
+            "x_col_pix": x_cen,
+            "wavel": wavel_cen,
+            "wavel_lo": wavel_lo,
+            "wavel_hi": wavel_hi,
+            "width": width,
+            "x_lo_pix": (x_cen - 0.5) * u.pix,
+            "x_hi_pix": (x_cen + 0.5) * u.pix,
             "spectra_adu": spectra,
             "spectra_adu_per_um": {
-                component: spectrum / solution.width
-                for component, spectrum in spectra.items()
+                component: spectrum / width for component, spectrum in spectra.items()
             },
             "error_adu": error,
-            "error_adu_per_um": None if error is None else error / solution.width,
+            "error_adu_per_um": None if error is None else error / width,
+            "bins": bins,
         }
     return out

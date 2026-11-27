@@ -8,9 +8,9 @@ from typing import Dict, List
 import astropy.units as u
 import numpy as np
 
-from ...utils.helpers.output_dirs import FYI, output_dir
+from ...utils.helpers.output_dirs import FYI, INTERMEDIATE, output_dir
 from ...utils.types import ConfigLike
-from ...viz.extraction import plot_extracted_spectra
+from ...viz.extraction import plot_extracted_spectra, plot_extraction_profile
 from . import aperture, dispersion, effects, readouts, transmission
 from .aperture import (
     BACKGROUND_REGISTRY,
@@ -18,6 +18,7 @@ from .aperture import (
     _enabled_background_names,
 )
 from .channels import OutputChannel
+from .readouts import write_extraction_profile_fits
 from .effects import DetectorEffect, _config_get, build_detector_effects
 from .wavel_solution import (
     WavelSolution,
@@ -306,9 +307,28 @@ class InstrumentDepTerms:
         dc_rates = ref_detector.dark_current_rate_e_pix_sec.to_value(
             u.electron / (u.pix * u.second)
         )
+        # extraction profile (extended Gaussian across the trace)
+        profile_center_y = _config_get(
+            self.config, "extraction", "profile_center_y_pix"
+        )
+        profile_sigma_y = _config_get(self.config, "extraction", "profile_sigma_y_pix")
+        if profile_center_y is None or profile_sigma_y is None:
+            raise KeyError(
+                "[extraction] profile_center_y_pix and profile_sigma_y_pix must be set "
+                "(the Gaussian extraction profile across the trace)"
+            )
+        box_half_height = float(
+            _config_get(self.config, "extraction", "box_half_height_pix", 1.0)
+        )
+        # the per-column wavelengths are needed to know which columns are on the trace
+        solution = self.load_wavel_solution()
         self.extracted_spectra_adu = readouts.extract_spectra_from_readouts(
             self.output_channels,
             self.readouts_file_name,
+            wavel_solution=solution,
+            profile_center_y=float(profile_center_y),
+            profile_sigma_y=float(profile_sigma_y),
+            box_half_height=box_half_height,
             method=method,
             t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
             dc_rates=dc_rates,
@@ -323,16 +343,33 @@ class InstrumentDepTerms:
             if ch.extracted_error_adu is not None
         }
 
-        # attach the wavelength solution to the extracted spectra
+        # attach the wavelength solution to the extracted spectra (per column)
         self.extracted_spectra_wavel = apply_wavel_solution(
             self.extracted_spectra_adu,
-            self.load_wavel_solution(),
+            solution,
             self.extracted_errors_adu,
+            x_col_pix={
+                name: ch.extracted_x_col_pix for name, ch in self.output_channels.items()
+            },
         )
 
         if plot:  # pragma: no cover
             angle_deg = next(iter(self.output_channels.values())).angle_deg
             angle_tag = f"_angle_{angle_deg:06.2f}" if angle_deg is not None else ""
+            # the extraction profile (the same at every angle): FITS + plot, once
+            ref_channel = next(iter(self.output_channels.values()))
+            profile_fits = output_dir(self.config, INTERMEDIATE) + "extraction_profile.fits"
+            if not os.path.exists(profile_fits):
+                write_extraction_profile_fits(
+                    ref_channel.extraction_profile,
+                    profile_fits,
+                    x_col_pix=ref_channel.extracted_x_col_pix,
+                    npix_eff=ref_channel.extracted_npix_eff,
+                )
+                plot_extraction_profile(
+                    ref_channel.extraction_profile,
+                    output_dir(self.config, FYI) + "extraction_profile.png",
+                )
             plot_extracted_spectra(
                 self.extracted_spectra_wavel,
                 self.config,

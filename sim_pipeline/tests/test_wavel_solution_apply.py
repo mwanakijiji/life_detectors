@@ -21,6 +21,7 @@ from modules.core.instrumental.wavel_solution import (  # noqa: E402
     WavelSolution,
     apply_wavel_solution,
     read_wavel_solution,
+    wavel_at_x,
     wavel_solution_file_from_config,
 )
 from modules.viz.extraction import plot_extracted_spectra  # noqa: E402
@@ -52,13 +53,27 @@ def config(tmp_path):
     }
 
 
-def _fake_spectra(n_bins, n_dc=1, n_read=2):
+def _fake_spectra(n_cols, n_dc=1, n_read=2):
     return {
         "output_3_dark": {
-            "star": np.ones((n_dc, n_read, n_bins)) * u.adu,
-            "instrum_systematics": np.zeros((n_dc, n_read, n_bins)) * u.adu,
+            "star": np.ones((n_dc, n_read, n_cols)) * u.adu,
+            "instrum_systematics": np.zeros((n_dc, n_read, n_cols)) * u.adu,
         }
     }
+
+
+def _column_solution(config):
+    """The dispersion law's solution (bins + per-column wavelengths), and the centres
+    of the columns it gives a wavelength (the trace: x = 300 .. 366)."""
+    edges = wavel_bin_edges_from_config(config)
+    law = DispersionLaw(config)
+    wavel_col = law.wavel_at_x(np.arange(400) + 0.5, edges) * u.um
+    x_edges = law.starting_pixel[1] + law.pix_per_wavel_bin * np.arange(edges.size)
+    solution = WavelSolution.from_bin_edges(
+        edges, source="test", x_edges=x_edges, wavel_col=wavel_col
+    )
+    x_col = np.flatnonzero(np.isfinite(wavel_col.value)) + 0.5
+    return solution, x_col
 
 
 def test_read_matches_written_solution(config, tmp_path):
@@ -83,38 +98,71 @@ def test_file_from_config_prefers_read_key(config):
 
 
 def test_apply_attaches_wavelength_and_per_um(config):
-    solution = WavelSolution.from_bin_edges(
-        wavel_bin_edges_from_config(config), source="test"
+    solution, x_col = _column_solution(config)
+    spectra = _fake_spectra(x_col.size)
+    errors = {"output_3_dark": {"error": np.full((1, 2, x_col.size), 0.5) * u.adu}}
+    out = apply_wavel_solution(
+        spectra, solution, errors, x_col_pix={"output_3_dark": x_col}
     )
-    spectra = _fake_spectra(solution.n_bins)
-    errors = {"output_3_dark": {"error": np.full((1, 2, solution.n_bins), 0.5) * u.adu}}
-    out = apply_wavel_solution(spectra, solution, errors)
 
     entry = out["output_3_dark"]
-    assert u.allclose(entry["wavel"], solution.wavel_cen)
+    # each column's wavelength: the solution's per-column value at its centre
+    assert u.allclose(entry["wavel"], solution.wavel_col[x_col.astype(int)])
+    assert np.all(entry["wavel_lo"] < entry["wavel"])
+    assert np.all(entry["wavel"] < entry["wavel_hi"])
+    assert u.allclose(entry["wavel_hi"][:-1], entry["wavel_lo"][1:])
+    assert u.allclose(entry["width"], entry["wavel_hi"] - entry["wavel_lo"])
+    np.testing.assert_allclose(entry["x_col_pix"], x_col)
     assert entry["spectra_adu"] is spectra["output_3_dark"]
     per_um = entry["spectra_adu_per_um"]["star"]
     assert per_um.unit == u.adu / u.um
-    assert u.allclose(per_um[0, 0], 1.0 * u.adu / solution.width)
-    assert u.allclose(entry["error_adu_per_um"][0, 1], 0.5 * u.adu / solution.width)
+    assert u.allclose(per_um[0, 0], 1.0 * u.adu / entry["width"])
+    assert u.allclose(entry["error_adu_per_um"][0, 1], 0.5 * u.adu / entry["width"])
+    # the solution's bins ride along untouched, for resampling downstream
+    assert u.allclose(entry["bins"]["wavel_lo"], solution.wavel_lo)
+    assert u.allclose(entry["bins"]["x_hi_pix"], solution.x_hi)
 
 
 def test_apply_without_errors_gives_none(config):
-    solution = WavelSolution.from_bin_edges(
-        wavel_bin_edges_from_config(config), source="test"
-    )
-    entry = apply_wavel_solution(_fake_spectra(solution.n_bins), solution)[
-        "output_3_dark"
-    ]
+    solution, x_col = _column_solution(config)
+    entry = apply_wavel_solution(
+        _fake_spectra(x_col.size), solution, x_col_pix={"output_3_dark": x_col}
+    )["output_3_dark"]
     assert entry["error_adu"] is None and entry["error_adu_per_um"] is None
 
 
-def test_apply_rejects_bin_count_mismatch(config):
+def test_apply_rejects_column_count_mismatch(config):
+    solution, x_col = _column_solution(config)
+    with pytest.raises(ValueError, match="columns"):
+        apply_wavel_solution(
+            _fake_spectra(x_col.size - 1), solution, x_col_pix={"output_3_dark": x_col}
+        )
+
+
+def test_apply_needs_column_positions(config):
+    solution, x_col = _column_solution(config)
+    with pytest.raises(ValueError, match="x_col_pix"):
+        apply_wavel_solution(_fake_spectra(x_col.size), solution)
+
+
+def test_wavel_at_x_interpolates_and_extrapolates_half_a_pixel(config):
+    solution, x_col = _column_solution(config)
+    law = DispersionLaw(config)
+    edges = wavel_bin_edges_from_config(config)
+    # geometric bins at constant pix per bin: log(lambda) is linear in x, so the
+    # interpolation between column centres reproduces the law everywhere on the trace
+    x = np.array([300.0, 300.5, 333.3, 365.9, 366.0])
+    np.testing.assert_allclose(wavel_at_x(solution, x), law.wavel_at_x(x, edges))
+    # more than half a pixel beyond the outermost column centres: off the trace
+    assert np.all(np.isnan(wavel_at_x(solution, np.array([299.9, 366.1]))))
+
+
+def test_wavel_at_x_needs_per_column_wavelengths(config):
     solution = WavelSolution.from_bin_edges(
         wavel_bin_edges_from_config(config), source="test"
     )
-    with pytest.raises(ValueError, match="wavelength bins"):
-        apply_wavel_solution(_fake_spectra(solution.n_bins - 1), solution)
+    with pytest.raises(ValueError, match="WAVEL_COL"):
+        wavel_at_x(solution, np.array([300.5]))
 
 
 def test_load_wavel_solution_reads_file_once(config):
@@ -141,6 +189,10 @@ def test_load_wavel_solution_falls_back_to_channel_bins(config, tmp_path, caplog
 
 
 def test_extraction_puts_spectra_on_wavelength_solution(config, tmp_path):
+    # box_sum over the 3 trace rows (100-102, centre 101.5)
+    config["extraction"]["profile_center_y_pix"] = "101.5"
+    config["extraction"]["profile_sigma_y_pix"] = "0.5"
+    config["extraction"]["box_half_height_pix"] = "1.5"
     instr = InstrumentDepTerms(config, sources_astroph={}, sources_to_include=[])
     instr.define_dispersion(plot=False)
     n_bins = len(instr.output_channels["output_1_bright"].bin_centers)
@@ -156,31 +208,34 @@ def test_extraction_puts_spectra_on_wavelength_solution(config, tmp_path):
 
     assert set(instr.extracted_spectra_wavel) == set(instr.output_channels)
     entry = instr.extracted_spectra_wavel["output_3_dark"]
-    assert u.allclose(entry["wavel"], instr.wavel_solution.wavel_cen)
-    assert entry["spectra_adu"]["star"].shape == (1, 2, n_bins)
+    x_col = entry["x_col_pix"]
+    # one sample per trace column (66 = 30 bins x 2.2 columns)
+    assert x_col.size == 66
+    np.testing.assert_allclose(x_col, 300.5 + np.arange(66))
+    assert u.allclose(entry["wavel"], wavel_at_x(instr.wavel_solution, x_col) * u.um)
+    assert entry["spectra_adu"]["star"].shape == (1, 2, 66)
     assert u.allclose(
         entry["spectra_adu_per_um"]["star"],
-        entry["spectra_adu"]["star"] / instr.wavel_solution.width,
+        entry["spectra_adu"]["star"] / entry["width"],
     )
 
 
 def test_plot_extracted_spectra_writes_png(config, tmp_path):
-    solution = WavelSolution.from_bin_edges(
-        wavel_bin_edges_from_config(config), source="test"
-    )
+    solution, x_col = _column_solution(config)
+    names = ["output_1_bright", "output_2_bright", "output_3_dark"]
     spectra = {
         name: {
-            "star": np.ones((1, 2, solution.n_bins)) * u.adu,
-            "instrum_systematics": np.zeros((1, 2, solution.n_bins)) * u.adu,
+            "star": np.ones((1, 2, x_col.size)) * u.adu,
+            "instrum_systematics": np.zeros((1, 2, x_col.size)) * u.adu,
         }
-        for name in ["output_1_bright", "output_2_bright", "output_3_dark"]
+        for name in names
     }
-    errors = {
-        "output_3_dark": {"error": np.full((1, 2, solution.n_bins), 0.1) * u.adu}
-    }
+    errors = {"output_3_dark": {"error": np.full((1, 2, x_col.size), 0.1) * u.adu}}
     out = tmp_path / "extracted_spectra_angle_000.00.png"
     plot_extracted_spectra(
-        apply_wavel_solution(spectra, solution, errors),
+        apply_wavel_solution(
+            spectra, solution, errors, x_col_pix={name: x_col for name in names}
+        ),
         config,
         str(out),
         dc_rates=[0.1],

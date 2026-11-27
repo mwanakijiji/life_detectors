@@ -466,6 +466,8 @@ def flux_conservation_config(tmp_path):
         "target": {"distance": "10.0", "z_exozodiacal": "1.0"},
         "nulling": {"null": "False", "nulling_factor": "0.001"},
         "dirs": {"save_s2n_data_unique_dir": str(tmp_path / "out") + "/"},
+        # Gaussian extraction profile on the 2-row trace (rows 100-101)
+        "extraction": {"profile_center_y_pix": "101.0", "profile_sigma_y_pix": "0.2"},
     }
 
 
@@ -794,9 +796,13 @@ class TestRunSingleCalculation:
             flux_conservation_config["dirs"]["save_s2n_data_unique_dir"]
             + "readouts.fits",
         )
+        # the Gaussian extraction profile (sigma 0.2) on the 2-row top-hat trace
+        # biases the extracted flux by ~2 Phi(-1/sigma) ~ 6e-7 (more for very bright
+        # columns, whose variance weights favour the empty rows' Gaussian tails)
         np.testing.assert_allclose(
             total_adu_on_footprint.value,
             independent_adu.value,
+            rtol=1e-5,
             err_msg="footprint ADU should match spectra extracted "
             "from the readout FITS",
         )
@@ -966,9 +972,10 @@ class TestRunSingleCalculation:
         angles_seen = []
 
         def _capture_reset_state(
-            *, override_stellar_mask=False, angle_deg=None, plot=False
+            *, wavel_m=None, override_stellar_mask=False, angle_deg=None, plot=False
         ):
-            del override_stellar_mask, plot  # keyword signature of the mocked stage
+            # keyword signature of the mocked stage
+            del wavel_m, override_stellar_mask, plot
             for channel in mock_instrument.output_channels.values():
                 angles_seen.append((angle_deg, channel.name, channel.angle_deg))
                 assert channel.astroph_signal == {}

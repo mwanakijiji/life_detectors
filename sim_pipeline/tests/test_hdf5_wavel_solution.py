@@ -63,7 +63,10 @@ def _extracted(n_bins, n_read=2):
 
 
 def _solution_for_channels(channels, n_pix_x=400):
-    """A solution matching make_output_channels' bins, with x edges and columns."""
+    """A solution matching make_output_channels' bins, with x edges and columns;
+    moves the channels' extracted columns onto the solution's columns 300-302."""
+    for channel in channels.values():
+        channel.extracted_x_col_pix = 300.5 + np.arange(3)
     edges = next(iter(channels.values())).bin_edges
     n_bins = len(edges) - 1
     x_edges = 300.0 + 2.2 * np.arange(n_bins + 1)
@@ -113,20 +116,41 @@ def test_hdf5_records_bin_x_columns_and_source(tmp_path, make_output_channels):
         assert subgroups == set(NAMES)
 
 
-def test_hdf5_without_solution_records_only_the_note(tmp_path, make_output_channels):
+def test_hdf5_without_solution_raises(tmp_path, make_output_channels):
+    # per-column spectra need the solution to give each column its wavelength
+    with pytest.raises(ValueError, match="wavelength solution"):
+        record_info_at_angle_and_qe(
+            angle_deg=0.0,
+            qe=0.7,
+            output_channels=make_output_channels(n_bins=3),
+            save_dir=str(tmp_path) + "/",
+            t_frame=10.0 * u.s,
+            extracted_spectra_adu=_extracted(3),
+        )
+
+
+def test_hdf5_column_wavelengths_interpolated_from_solution(
+    tmp_path, make_output_channels
+):
+    channels = make_output_channels(n_bins=3)
+    solution = _solution_for_channels(channels)
     record_info_at_angle_and_qe(
         angle_deg=0.0,
         qe=0.7,
-        output_channels=make_output_channels(n_bins=3),
+        output_channels=channels,
         save_dir=str(tmp_path) + "/",
         t_frame=10.0 * u.s,
         extracted_spectra_adu=_extracted(3),
+        wavel_solution=solution,
     )
     with h5py.File(tmp_path / "angle_000.00_qe_0.70.hdf5", "r") as handle:
         group = handle["__extracted_qe_0.70"]
-        assert group.attrs[WAVEL_SOLUTION_FILE_ATTR] == "(none given)"
-        for key in (X_START_KEY, X_END_KEY, WAVEL_PER_COLUMN_KEY):
-            assert key not in group
+        # column centres 300.5-302.5 are exactly the solution's samples
+        np.testing.assert_allclose(group["center"][()], solution.wavel_col.value[300:303])
+        # the edge between columns 300 and 301 (x = 301) is interpolated in log(lambda)
+        expected = np.sqrt(solution.wavel_col.value[300] * solution.wavel_col.value[301])
+        np.testing.assert_allclose(group["upper_edge"][0], expected)
+        np.testing.assert_allclose(group["lower_edge"][1], expected)
 
 
 def test_cubes_still_assemble_with_solution_datasets(tmp_path, make_output_channels):

@@ -11,7 +11,7 @@ import astropy.units as u
 import h5py
 import numpy as np
 
-from ...core.instrumental.dispersion import DispersionLaw
+from ...core.instrumental.wavel_solution import wavel_at_x
 from ...pipeline_registry import pipeline_stage
 from .keys import (
     canonical_angle_deg,
@@ -36,6 +36,12 @@ X_START_KEY = "x_start_pix"
 X_END_KEY = "x_end_pix"
 WAVEL_PER_COLUMN_KEY = "wavel_per_column"
 WAVEL_SOLUTION_FILE_ATTR = "wavel_solution_file"
+BIN_WAVEL_LO_KEY = "bin_wavel_lo"
+BIN_WAVEL_CEN_KEY = "bin_wavel_cen"
+BIN_WAVEL_HI_KEY = "bin_wavel_hi"
+# sampling of the extracted spectra (group attribute)
+SAMPLING_ATTR = "sampling"
+SAMPLING_COLUMN = "detector_column"
 
 
 def _extracted_group_name(qe: float) -> str:
@@ -52,11 +58,24 @@ def _to_value(quantity: u.Quantity | np.ndarray, unit: str) -> np.ndarray:
 def _write_wavel_solution(
     group: h5py.Group, wavel_solution: WavelSolution | None
 ) -> None:
-    """Record the wavelength solution used for these spectra in the extracted group."""
+    """Record the wavelength solution used for these spectra in the extracted group,
+    including its wavelength bins (not used by the per-column extraction; kept for
+    resampling into bins downstream)."""
     if wavel_solution is None:
         group.attrs[WAVEL_SOLUTION_FILE_ATTR] = "(none given)"
         return
     group.attrs[WAVEL_SOLUTION_FILE_ATTR] = str(wavel_solution.source)
+    for key, values, what in (
+        (BIN_WAVEL_LO_KEY, wavel_solution.wavel_lo, "lower edge"),
+        (BIN_WAVEL_CEN_KEY, wavel_solution.wavel_cen, "centre"),
+        (BIN_WAVEL_HI_KEY, wavel_solution.wavel_hi, "upper edge"),
+    ):
+        dset = group.create_dataset(key, data=_to_value(values, "um"))
+        dset.attrs["unit"] = "um"
+        dset.attrs["description"] = (
+            f"Wavelength-solution bins: {what} of each bin (for resampling the "
+            "per-column spectra into bins; not used by the extraction)"
+        )
     if wavel_solution.x_lo is not None and wavel_solution.x_hi is not None:
         for key, values, what in (
             (X_START_KEY, wavel_solution.x_lo, "start"),
@@ -91,15 +110,30 @@ def _write_extracted_spectra(
     extraction_method: str,
     wavel_solution: WavelSolution | None = None,
 ) -> None:
-    """Write per-readout extracted spectra (and errors), bin geometry and the
-    wavelength solution to an angle HDF5 file, in ADU and (in each channel's
-    __electrons subgroup) in electrons.
+    """Write per-readout extracted spectra (and errors), the per-column geometry and
+    the wavelength solution (incl. its bins) to an angle HDF5 file, in ADU and (in
+    each channel's __electrons subgroup) in electrons.
     """
+    if wavel_solution is None:
+        raise ValueError(
+            "The per-column spectra need the wavelength solution (wavel_solution) to "
+            "record each column's wavelength"
+        )
     ref_channel = output_channels["output_3_dark"]
     det = ref_channel.detector
     dc_rates = np.atleast_1d(
         det.dark_current_rate_e_pix_sec.to_value(u.electron / (u.pix * u.s))
     )
+    x_col_pix = np.asarray(ref_channel.extracted_x_col_pix, dtype=float)
+    for name in extracted_spectra_adu:
+        other = output_channels[name].extracted_x_col_pix
+        if other is None or not np.array_equal(np.asarray(other), x_col_pix):
+            raise ValueError(
+                f"{name} was extracted on different detector columns than "
+                f"{ref_channel.name}; the angle file needs one column axis"
+            )
+    wavel_lo = wavel_at_x(wavel_solution, x_col_pix - 0.5)
+    wavel_hi = wavel_at_x(wavel_solution, x_col_pix + 0.5)
     with h5py.File(file_name_hdf5, "w") as handle:
         group = handle.create_group(_extracted_group_name(qe))
         group.attrs["angle_deg"] = float(angle_deg)
@@ -107,13 +141,22 @@ def _write_extracted_spectra(
         group.attrs["t_frame_s"] = float(t_frame.to_value(u.s))
         group.attrs["gain_e_per_adu"] = float(det.gain.to_value(u.electron / u.adu))
         group.attrs["extraction_method"] = str(extraction_method)
+        group.attrs[SAMPLING_ATTR] = SAMPLING_COLUMN
         group.create_dataset("dc_rates", data=dc_rates)
-        group.create_dataset(
-            "npix", data=DispersionLaw.n_pix_per_bin(det.footprint_cube).to_value(u.pix)
-        )
-        group.create_dataset("center", data=_to_value(ref_channel.bin_centers, "um"))
-        group.create_dataset("width", data=_to_value(ref_channel.bin_widths, "um"))
-        group.create_dataset("edges", data=_to_value(ref_channel.bin_edges, "um"))
+        # per-column geometry (the spectra's last axis)
+        for key, values, unit, description in (
+            ("x_col_pix", x_col_pix, "pix", "Detector x of each column's centre"),
+            ("center", wavel_at_x(wavel_solution, x_col_pix), "um",
+             "Wavelength at each column's centre (interpolated, wavelength solution)"),
+            ("lower_edge", wavel_lo, "um", "Wavelength at each column's lower x edge"),
+            ("upper_edge", wavel_hi, "um", "Wavelength at each column's upper x edge"),
+            ("width", wavel_hi - wavel_lo, "um", "Wavelength span of each column"),
+            ("npix", np.asarray(ref_channel.extracted_npix_eff, dtype=float), "pix",
+             "Effective pixels per column (dark-current pedestal)"),
+        ):
+            dset = group.create_dataset(key, data=values)
+            dset.attrs["unit"] = unit
+            dset.attrs["description"] = description
         _write_wavel_solution(group, wavel_solution)
         n_readouts = None
         for ch_name, spectra in extracted_spectra_adu.items():
@@ -176,7 +219,18 @@ def record_info_at_angle_and_qe(
         angle_{angle}_qe_{qe}.hdf5
           __extracted_qe_{qe}/
             dc_rates                    dark-current values (e-/pix/s), one per DC slice
-            npix, center, width, edges  bin geometry (pix, um)
+
+            per-column geometry: one entry per extracted detector column (n_cols,)
+            x_col_pix                   detector x of each column's centre (pix)
+            center                      wavelength (um) at each column's centre
+            lower_edge, upper_edge      wavelength (um) at each column's x edges
+            width                       upper_edge - lower_edge (um)
+            npix                        effective pixels per column (dark pedestal)
+
+            wavelength solution (bins kept for resampling downstream; not used by the
+            per-column extraction):
+            bin_wavel_lo, bin_wavel_cen, bin_wavel_hi
+                                        (n_bins,) um, the solution's wavelength bins
             x_start_pix, x_end_pix      (n_bins,) detector x of each bin's start / end
                                         (continuous; column k spans k..k+1)
             wavel_per_column            (n_pix_x,) wavelength (um) at the centre of each
@@ -184,20 +238,21 @@ def record_info_at_angle_and_qe(
                                         (these three only if the wavelength solution
                                         gives them)
 
-            {channel}/{component}       (n_dc, n_readouts, n_bins) ADU per frame
-            {channel}/__error_total     (n_dc, n_readouts, n_bins) 1-sigma on the total,
+            {channel}/{component}       (n_dc, n_readouts, n_cols) ADU per frame
+            {channel}/__error_total     (n_dc, n_readouts, n_cols) 1-sigma on the total,
             ADU
-            {channel}/__vark_total      (n_dc, n_readouts, n_bins) Sharp & Birchall Eqn
+            {channel}/__vark_total      (n_dc, n_readouts, n_cols) Sharp & Birchall Eqn
             19 vark, ADU^2
                                         (the two __ datasets only for Sharp & Birchall)
             {channel}/__electrons/{component}
-                                        (n_dc, n_readouts, n_bins) electrons per frame
+                                        (n_dc, n_readouts, n_cols) electrons per frame
                                         (= ADU per frame x the channel's gain)
             {channel}/__electrons/__error_total, __vark_total
                                         the same, in e- and e-^2 (Sharp & Birchall only)
             {channel}/__electrons attrs: gain_e_per_adu
             attrs: angle_deg, qe, t_frame_s, gain_e_per_adu, n_readouts,
-                extraction_method, wavel_solution_file (path of the wavelength-
+                extraction_method, sampling ("detector_column"),
+                wavel_solution_file (path of the wavelength-
                 solution FITS used, "channel bin edges" if none was found, or
                 "(none given)")
     """

@@ -131,7 +131,9 @@ class TestBufferedReadoutCutout:
             assert (header["Y0"], header["X0"]) == (0, 0)
 
     @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
-    def test_extraction_unchanged_by_buffer(self, tmp_path, method):
+    def test_extraction_unchanged_by_buffer(
+        self, tmp_path, method, make_extraction_kwargs
+    ):
         tight = _channels(_detector_config())
         buffered = _channels(_detector_config("4, 4"))
         tight_file = str(tmp_path / "tight.fits")
@@ -139,7 +141,12 @@ class TestBufferedReadoutCutout:
         write_detector_readouts(tight, tight_file, t_frame=10.0 * u.s)
         write_detector_readouts(buffered, buffered_file, t_frame=10.0 * u.s)
 
-        kwargs = {"method": method, "t_frame": 10.0 * u.s, "dc_rates": [0.1, 0.5]}
+        kwargs = {
+            "method": method,
+            "t_frame": 10.0 * u.s,
+            "dc_rates": [0.1, 0.5],
+            **make_extraction_kwargs(_detector_config()),
+        }
         from_tight = extract_spectra_from_readouts(tight, tight_file, **kwargs)
         from_buffered = extract_spectra_from_readouts(buffered, buffered_file, **kwargs)
         for ch_name, spectra in from_tight.items():

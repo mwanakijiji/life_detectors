@@ -15,7 +15,6 @@ import pytest
 import yaml
 from astropy import units as u
 
-from modules.core.instrumental.dispersion import DispersionLaw
 from modules.utils.helpers.config_ops import (
     _normalize_output_root,
     apply_output_root_override,
@@ -489,7 +488,9 @@ class TestRecordInfoAtAngleAndQe:
             for i, name in enumerate(cls.NAMES)
         }
 
-    def test_writes_only_extracted_spectra_group(self, tmp_path, make_output_channels):
+    def test_writes_only_extracted_spectra_group(
+        self, tmp_path, make_output_channels, make_column_solution
+    ):
         save_dir = str(tmp_path) + "/"
         n_bins, n_readouts = 3, 2
         output_channels = make_output_channels(n_bins=n_bins, gain=2.0)
@@ -501,6 +502,7 @@ class TestRecordInfoAtAngleAndQe:
             output_channels=output_channels,
             save_dir=save_dir,
             t_frame=10.0 * u.s,
+            wavel_solution=make_column_solution(3),
             extracted_spectra_adu=extracted,
         )
 
@@ -514,12 +516,22 @@ class TestRecordInfoAtAngleAndQe:
             assert group.attrs["gain_e_per_adu"] == 2.0
             assert group.attrs["extraction_method"] == "sharp_birchall"
             assert np.allclose(group["dc_rates"][()], [0.0])
+            # per-column geometry: the extracted columns, wavelengths interpolated
+            # from the solution's per-column wavelengths
             ref = output_channels["output_3_dark"]
-            npix = DispersionLaw.n_pix_per_bin(ref.detector.footprint_cube).value
-            assert np.allclose(group["npix"][()], npix)
-            assert np.allclose(group["center"][()], ref.bin_centers.value)
-            assert np.allclose(group["width"][()], ref.bin_widths.value)
-            assert np.allclose(group["edges"][()], ref.bin_edges.value)
+            assert group.attrs["sampling"] == "detector_column"
+            assert np.allclose(group["x_col_pix"][()], ref.extracted_x_col_pix)
+            assert np.allclose(group["npix"][()], ref.extracted_npix_eff)
+            assert np.allclose(group["center"][()], np.geomspace(5.0, 6.0, n_bins))
+            assert np.all(group["lower_edge"][()] < group["center"][()])
+            assert np.all(group["center"][()] < group["upper_edge"][()])
+            assert np.allclose(group["upper_edge"][:-1], group["lower_edge"][1:])
+            assert np.allclose(
+                group["width"][()], group["upper_edge"][()] - group["lower_edge"][()]
+            )
+            # the solution's bins are kept for resampling downstream
+            assert np.allclose(group["bin_wavel_lo"][()], [4.9, 5.5])
+            assert np.allclose(group["bin_wavel_hi"][()], [5.5, 6.1])
             # channels are the only subgroups of the extracted group
             subgroups = {k for k in group if isinstance(group[k], h5py.Group)}
             assert subgroups == set(extracted)
@@ -534,7 +546,9 @@ class TestRecordInfoAtAngleAndQe:
                 extracted["output_3_dark"]["star"].value,
             )
 
-    def test_writes_electrons_per_frame(self, tmp_path, make_output_channels):
+    def test_writes_electrons_per_frame(
+        self, tmp_path, make_output_channels, make_column_solution
+    ):
         save_dir = str(tmp_path) + "/"
         output_channels = make_output_channels(n_bins=3, gain=2.5)
         extracted = self._extracted(n_readouts=2, n_bins=3)
@@ -545,6 +559,7 @@ class TestRecordInfoAtAngleAndQe:
             output_channels=output_channels,
             save_dir=save_dir,
             t_frame=10.0 * u.s,
+            wavel_solution=make_column_solution(3),
             extracted_spectra_adu=extracted,
         )
 
@@ -560,7 +575,9 @@ class TestRecordInfoAtAngleAndQe:
                         e_group[comp][()], extracted[ch_name][comp].value * 2.5
                     )
 
-    def test_writes_errors_and_dc_axis(self, tmp_path, make_output_channels):
+    def test_writes_errors_and_dc_axis(
+        self, tmp_path, make_output_channels, make_column_solution
+    ):
         save_dir = str(tmp_path) + "/"
         output_channels = make_output_channels(n_bins=3)
         for channel in output_channels.values():
@@ -582,6 +599,7 @@ class TestRecordInfoAtAngleAndQe:
             output_channels=output_channels,
             save_dir=save_dir,
             t_frame=10.0 * u.s,
+            wavel_solution=make_column_solution(3),
             extracted_spectra_adu=extracted,
             extracted_errors_adu=errors,
             extraction_method="sharp_birchall",
@@ -603,7 +621,9 @@ class TestRecordInfoAtAngleAndQe:
             assert e_group["__error_total"].attrs["unit"] == "electron"
             assert e_group["__vark_total"].attrs["unit"] == "electron2"
 
-    def test_rejects_wrong_number_of_dc_slices(self, tmp_path, make_output_channels):
+    def test_rejects_wrong_number_of_dc_slices(
+        self, tmp_path, make_output_channels, make_column_solution
+    ):
         with pytest.raises(ValueError, match="DC slices"):
             record_info_at_angle_and_qe(
                 angle_deg=0.0,
@@ -611,10 +631,13 @@ class TestRecordInfoAtAngleAndQe:
                 output_channels=make_output_channels(),
                 save_dir=str(tmp_path) + "/",
                 t_frame=10.0 * u.s,
+                wavel_solution=make_column_solution(3),
                 extracted_spectra_adu=self._extracted(1, 3, n_dc=2),
             )
 
-    def test_replaces_stale_file(self, tmp_path, make_output_channels):
+    def test_replaces_stale_file(
+        self, tmp_path, make_output_channels, make_column_solution
+    ):
         save_dir = str(tmp_path) + "/"
         hdf5_path = tmp_path / "angle_045.00_qe_0.70.hdf5"
         with h5py.File(hdf5_path, "w") as handle:
@@ -626,6 +649,7 @@ class TestRecordInfoAtAngleAndQe:
             output_channels=make_output_channels(),
             save_dir=save_dir,
             t_frame=10.0 * u.s,
+            wavel_solution=make_column_solution(3),
             extracted_spectra_adu=self._extracted(1, 3),
         )
 

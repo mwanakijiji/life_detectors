@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import scipy.sparse
+from scipy.special import ndtr
 from astropy import units as u
 from astropy.io import fits
 
@@ -27,6 +28,7 @@ from modules.core.instrumental.effects import (
 from modules.core.instrumental.pipeline import InstrumentDepTerms
 from modules.core.instrumental.readouts import (
     extract_spectra_from_readouts,
+    gaussian_trace_profile,
     write_detector_readouts,
 )
 
@@ -1187,7 +1189,12 @@ class TestDetectorReadouts:
 
     @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
     def test_extract_from_cutout_matches_full_frame(
-        self, channels_with_frames, tmp_path, method
+        self,
+        channels_with_frames,
+        tmp_path,
+        method,
+        detector_geometry_config,
+        make_extraction_kwargs,
     ):
         cutout_file = str(tmp_path / "cutout.fits")
         full_file = str(tmp_path / "full.fits")
@@ -1195,7 +1202,12 @@ class TestDetectorReadouts:
         write_detector_readouts(
             channels_with_frames, full_file, t_frame=10.0 * u.s, cutout=False
         )
-        kwargs = {"method": method, "t_frame": 10.0 * u.s, "dc_rates": [0.1]}
+        kwargs = {
+            "method": method,
+            "t_frame": 10.0 * u.s,
+            "dc_rates": [0.1],
+            **make_extraction_kwargs(detector_geometry_config),
+        }
         from_full = extract_spectra_from_readouts(
             channels_with_frames, full_file, **kwargs
         )
@@ -1245,89 +1257,199 @@ class TestDetectorReadouts:
         return channels
 
     def test_box_sum_keeps_readout_axis_and_conserves_total(
-        self, detector_geometry_config, tmp_path
+        self, detector_geometry_config, tmp_path, make_extraction_kwargs
     ):
         channels = self._ramp_channels(detector_geometry_config)
         file_name = str(tmp_path / "readouts.fits")
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
-        extracted = extract_spectra_from_readouts(channels, file_name, method="box_sum")
+        extracted = extract_spectra_from_readouts(
+            channels,
+            file_name,
+            method="box_sum",
+            **make_extraction_kwargs(detector_geometry_config),
+        )
 
         channel = channels["output_3_dark"]
         star = extracted["output_3_dark"]["star"]
         systematics = extracted["output_3_dark"][SYSTEMATICS_KEY]
         assert star.unit == u.adu
-        assert star.shape == (1, 3, 3)  # (n_dc, n_readouts, n_bins)
+        # (n_dc, n_readouts, n_cols): trace columns 300-306 (3 bins x 2.2 pix)
+        assert star.shape == (1, 3, 7)
+        np.testing.assert_allclose(channel.extracted_x_col_pix, 300.5 + np.arange(7))
+        np.testing.assert_allclose(channel.extracted_npix_eff, 3.0)  # rows summed
         assert channel.extracted_spectra_adu["star"] is star
         assert channel.extracted_error_adu is None
-        bin_map = channel.detector.bin_index_map()
         for i, frames in enumerate(channel.readout_frames):
             image_adu = frames.source_e["star"] / 2.0
             assert np.isclose(star.value[0, i].sum(), image_adu.sum())
-            # box sum: each bin is the sum of the pixels assigned to it
-            for b in range(3):
-                assert np.isclose(star.value[0, i, b], image_adu[bin_map == b].sum())
+            # box sum: each column is the sum of the trace rows 100-102
+            np.testing.assert_allclose(
+                star.value[0, i], image_adu[100:103, 300:307].sum(axis=0)
+            )
             assert np.isclose(
                 systematics.value[0, i].sum(),
-                (frames.systematics_e[bin_map >= 0] / 2.0).sum(),
+                (frames.systematics_e[100:103, 300:307] / 2.0).sum(),
             )
         assert systematics.value[0, 0].sum() < systematics.value[0, 2].sum()
 
-    def test_sharp_birchall_conserves_totals_and_gives_errors_per_dc(
-        self, detector_geometry_config, tmp_path, caplog
+    def test_sharp_birchall_matches_gaussian_profile_solution_per_dc(
+        self, detector_geometry_config, tmp_path, caplog, make_extraction_kwargs
     ):
         channels = self._ramp_channels(detector_geometry_config, read_noise="6.0")
         file_name = str(tmp_path / "readouts.fits")
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
         dc_rates = [0.1, 0.5]
+        kwargs = make_extraction_kwargs(detector_geometry_config, sigma_y=0.5)
         with caplog.at_level("WARNING"):
             extracted = extract_spectra_from_readouts(
-                channels, file_name, t_frame=10.0 * u.s, dc_rates=dc_rates
+                channels, file_name, t_frame=10.0 * u.s, dc_rates=dc_rates, **kwargs
             )
         assert "modelled from noiseless readout frames" in caplog.text
 
         channel = channels["output_3_dark"]
-        det = channel.detector
         star = extracted["output_3_dark"]["star"]
         systematics = extracted["output_3_dark"][SYSTEMATICS_KEY]
         error = channel.extracted_error_adu
-        assert star.shape == systematics.shape == error.shape == (2, 3, 3)
+        assert star.shape == systematics.shape == error.shape == (2, 3, 7)
         assert error.unit == u.adu
-        assert channel.extracted_vark_adu2.shape == (2, 3, 3)
+        assert channel.extracted_vark_adu2.shape == (2, 3, 7)
 
-        y0, y1, x0, x1 = det.footprint_bbox()
-        fp = det.footprint_cube[:, y0:y1, x0:x1]
-        image = fp.sum(axis=0)
-        fraction = fp.sum(axis=1) / image.sum(axis=0)  # (n_bins, nx)
-        on_trace = image > 0
+        # the Gaussian profile across the 3 trace rows (cutout rows = trace rows)
+        y0, y1, x0, x1 = channel.detector.footprint_bbox()
+        rows = np.arange(y0, y1)
+        sig = 0.5
+        p = ndtr((rows + 1 - 101.5) / sig) - ndtr((rows - 101.5) / sig)
+        phi = (p / p.sum())[:, None]
+        np.testing.assert_allclose(channel.extracted_npix_eff, 1.0 / np.sum(phi**2))
         gain, t, rn = 2.0, 10.0, 6.0
         for i_dc, dc in enumerate(dc_rates):
             for i, frames in enumerate(channel.readout_frames):
                 star_adu = frames.source_e["star"][y0:y1, x0:x1] / gain
                 sys_adu = frames.systematics_e[y0:y1, x0:x1] / gain
-                # flux conserved, and split between bins by fractional column coverage
-                assert np.isclose(star.value[i_dc, i].sum(), star_adu[on_trace].sum())
-                assert np.allclose(star.value[i_dc, i], fraction @ star_adu.sum(axis=0))
-                assert np.isclose(
-                    systematics.value[i_dc, i].sum(), sys_adu[on_trace].sum()
-                )
-                # error^2 = sum_x f^2 Var(column), Var(column) = 1 / sum_y (phi^2 /
-                # sigma^2)
                 total_e = (star_adu + sys_adu) * gain
                 sigma2 = (total_e + dc * t) / gain**2 + (rn / gain) ** 2
-                phi = image / image.sum(axis=0)
-                col_var = 1.0 / np.sum(phi**2 / sigma2, axis=0)
-                assert np.allclose(error.value[i_dc, i] ** 2, (fraction**2) @ col_var)
-        # more dark current, larger errors; same flux
+                # per column: flux = sum(phi D / s^2) / sum(phi^2 / s^2),
+                # error^2 = 1 / sum(phi^2 / s^2): no rebinning, no bin fractions
+                denom = np.sum(phi**2 / sigma2, axis=0)
+                np.testing.assert_allclose(
+                    star.value[i_dc, i], np.sum(phi * star_adu / sigma2, axis=0) / denom
+                )
+                np.testing.assert_allclose(error.value[i_dc, i] ** 2, 1.0 / denom)
+        # more dark current, larger errors
         assert np.all(error.value[1] > error.value[0])
-        assert u.allclose(star[0], star[1])
 
-    def test_unknown_extraction_method_raises(self, channels_with_frames, tmp_path):
+    def test_sharp_birchall_conserves_flux_on_matching_two_row_trace(
+        self, detector_geometry_config, tmp_path, make_extraction_kwargs
+    ):
+        # a 2-row top-hat trace (rows 100-101): the Gaussian centred on the row
+        # boundary (y = 101) with sigma 0.2 matches it to ~2 Phi(-1/sigma) = 6e-7
+        config = {
+            "detector": {
+                **detector_geometry_config["detector"],
+                "pix_spectral_width": "2",
+                "gain": "2.0",
+                "read_noise": "6.0",
+            }
+        }
+        channels = {}
+        for name in ["output_1_bright", "output_2_bright", "output_3_dark", "output_4_dark"]:
+            channel = OutputChannel(name=name)
+            _attach_detector_footprint(channel, config, n_bins=5)
+            # the same rate in every bin: interior columns are identical
+            channel.astroph_signal["star"] = {
+                "flux_astro_1d_interpolated_ph_sec_pixel": np.full(5, 50.0)
+                * u.ph
+                / (u.s * u.pix)
+            }
+            channels[name] = channel
+        expose_plus_detector_effects(channels, [], t_frame=10.0 * u.s, n_readouts=1)
+        file_name = str(tmp_path / "readouts.fits")
+        write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
+        extracted = extract_spectra_from_readouts(
+            channels,
+            file_name,
+            t_frame=10.0 * u.s,
+            dc_rates=[0.1],
+            **make_extraction_kwargs(config, n_bins=5, center_y=101.0, sigma_y=0.2),
+        )
+        channel = channels["output_3_dark"]
+        star = extracted["output_3_dark"]["star"].value[0, 0]
+        image_adu = channel.readout_frames[0].source_e["star"] / 2.0
+        # flux: each column's total, to the profile-mismatch bias
+        np.testing.assert_allclose(star, image_adu.sum(axis=0)[300:311], rtol=1e-5)
+        np.testing.assert_allclose(star.sum(), image_adu.sum(), rtol=1e-5)
+        # no zigzag: equal signal in the full columns gives equal errors
+        # (the end column 310 is only partly illuminated)
+        error = channel.extracted_error_adu.value[0, 0]
+        np.testing.assert_allclose(error[:-1], error[0], rtol=1e-12)
+
+    def test_extraction_does_not_use_the_footprint(
+        self, channels_with_frames, tmp_path, detector_geometry_config, make_extraction_kwargs
+    ):
+        file_name = str(tmp_path / "readouts.fits")
+        write_detector_readouts(channels_with_frames, file_name, t_frame=10.0 * u.s)
+        # take away everything the simulator knows about the bins
+        for channel in channels_with_frames.values():
+            channel.detector.footprint_cube = None
+            channel.detector.bin_index_map = None
+        for method in ("sharp_birchall", "box_sum"):
+            extracted = extract_spectra_from_readouts(
+                channels_with_frames,
+                file_name,
+                method=method,
+                t_frame=10.0 * u.s,
+                dc_rates=[0.1],
+                **make_extraction_kwargs(detector_geometry_config),
+            )
+            assert extracted["output_3_dark"]["star"].shape == (1, 2, 7)
+
+    def test_unknown_extraction_method_raises(
+        self, channels_with_frames, tmp_path, detector_geometry_config, make_extraction_kwargs
+    ):
         file_name = str(tmp_path / "readouts.fits")
         write_detector_readouts(channels_with_frames, file_name, t_frame=10.0 * u.s)
         with pytest.raises(ValueError, match="Unknown extraction method"):
             extract_spectra_from_readouts(
-                channels_with_frames, file_name, method="nope"
+                channels_with_frames,
+                file_name,
+                method="nope",
+                **make_extraction_kwargs(detector_geometry_config),
             )
+
+
+class TestGaussianTraceProfile:
+    def test_sums_to_one_per_on_trace_column_and_zero_off_it(self):
+        on_trace = np.array([False, True, True, True, False])
+        profile = gaussian_trace_profile(
+            n_y=8, y0=96, center_y=101.0, sigma_y=0.6, on_trace=on_trace
+        )
+        assert profile.shape == (8, 5)
+        np.testing.assert_allclose(profile[:, on_trace].sum(axis=0), 1.0)
+        assert np.all(profile[:, ~on_trace] == 0.0)
+        # identical in every on-trace column (extended along the trace)
+        np.testing.assert_allclose(profile[:, 1], profile[:, 3])
+
+    def test_centre_uses_full_frame_rows_via_y0(self):
+        on_trace = np.ones(1, dtype=bool)
+        # centre on the boundary between rows 100 and 101 -> they get equal weight
+        for y0 in (90, 96):
+            profile = gaussian_trace_profile(12, y0, 101.0, 0.4, on_trace)[:, 0]
+            rows = y0 + np.arange(12)
+            assert np.isclose(profile[rows == 100][0], profile[rows == 101][0])
+            assert rows[np.argmax(profile)] in (100, 101)
+
+    def test_matches_pixel_integrated_gaussian(self):
+        rows = 96 + np.arange(10)
+        expected = ndtr((rows + 1 - 100.7) / 0.8) - ndtr((rows - 100.7) / 0.8)
+        profile = gaussian_trace_profile(10, 96, 100.7, 0.8, np.ones(1, dtype=bool))
+        np.testing.assert_allclose(profile[:, 0], expected / expected.sum())
+
+    def test_centre_outside_cutout_or_bad_sigma_raises(self):
+        on_trace = np.ones(3, dtype=bool)
+        with pytest.raises(ValueError, match="outside"):
+            gaussian_trace_profile(5, 96, 300.0, 0.2, on_trace)
+        with pytest.raises(ValueError, match="sigma"):
+            gaussian_trace_profile(5, 96, 98.0, 0.0, on_trace)
 
 
 class _ReadoutRampEffect(DetectorEffect):
