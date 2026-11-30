@@ -32,19 +32,27 @@ class OutputChannel:
     )  # astrophysical signals for this channel
     readout_frames: list = field(
         default_factory=list
-    )  # DetectorFrames for each readout at this angle (written to FITS)
+    )  # readout_frames[i_dc][i_readout]: DetectorFrames of each readout at this angle,
+    # one list per [detector] dark-current value (written to FITS)
     subsidiary_spectra_adu: dict = field(
         default_factory=dict
         # per-component (per-source) ADU, shape (n_dc, n_readouts, n_cols) (one sample
         # per detector column on the trace), each extracted from its own noiseless
-        # per-source frame of the FITS readouts (diagnostic; not what is measured)
+        # per-source frame of the FITS readouts (diagnostic; not what is measured;
+        # includes the dark_current component, the extracted expected dark charge)
     )
     # the channel's one physical extracted spectrum (from the true readout), in two
     # forms: {"per_column": {...}, "binned": {...}} (see
     # InstrumentDepTerms.extract_spectra_from_readouts)
     extracted_spectra_adu: dict = field(default_factory=dict)
     extracted_error_adu: Optional[np.ndarray] = (
-        # 1-sigma on the extracted total, (n_dc, n_readouts, n_cols); None for box sum
+        # 1-sigma the extraction reports for the measured spectrum (from the recorded
+        # frame), (n_dc, n_readouts, n_cols)
+        None
+    )
+    extracted_error_analytic_adu: Optional[np.ndarray] = (
+        # analytic 1-sigma of the noise drawn (expected frame through the same
+        # weights; a check), (n_dc, n_readouts, n_cols)
         None
     )
     extracted_vark_adu2: Optional[np.ndarray] = (
@@ -53,14 +61,14 @@ class OutputChannel:
     )
     # detector x of the centre of each extracted column, (n_cols,) pix
     extracted_x_col_pix: Optional[np.ndarray] = None
-    # effective pixels per extracted column (dark-current pedestal), (n_cols,)
+    # effective pixels per extracted column (equal-variance weights), (n_cols,)
     extracted_npix_eff: Optional[np.ndarray] = None
     # the extraction profile on this channel's cutout (see readouts.py)
     extraction_profile: Optional[dict] = None
-    # simulator truth: {source: (n_readouts, n_cols) ADU per column, summed straight
-    # down that source's noiseless per-source frame (no extraction)}
+    # simulator truth: {component: (n_dc, n_readouts, n_cols) ADU per column, summed
+    # straight down that component's noiseless frame (no extraction)}
     sim_truth_adu: dict = field(default_factory=dict)
-    # spectrum extracted from the true readout (all ADU contributions summed),
+    # spectrum extracted from the true readout (the recorded, noisy frames),
     # (n_dc, n_readouts, n_cols) ADU, or None
     extracted_readout_adu: Optional[np.ndarray] = None
     snr: Optional[float] = None

@@ -16,12 +16,20 @@ from astropy import units as u
 from astropy.io import fits
 
 from modules.core.instrumental.channels import OutputChannel
-from modules.core.instrumental.detector import SYSTEMATICS_KEY, Detector
+from modules.core.instrumental.detector import (
+    DARK_CURRENT_KEY,
+    SYSTEMATICS_KEY,
+    Detector,
+)
 from modules.core.instrumental.dispersion import DispersionLaw
 from modules.core.instrumental.effects import (
+    DarkCurrentEffect,
     DetectorEffect,
     DetectorFrames,
     HotPixelsEffect,
+    MultiplicativeEffect,
+    ReadNoiseEffect,
+    ShotNoiseEffect,
     build_detector_effects,
     expose_plus_detector_effects,
 )
@@ -31,6 +39,11 @@ from modules.core.instrumental.readouts import (
     gaussian_trace_profile,
     write_detector_readouts,
     write_true_readouts,
+)
+from modules.core.instrumental.transmission import (
+    OUTPUT_SCREEN_NAMES,
+    TransmissionScreens,
+    pass_through_transmission_screens,
 )
 from modules.core.instrumental.wavel_solution import apply_wavel_solution
 
@@ -352,10 +365,10 @@ class TestInstrumentDepTerms:
         # plt.show()  # only if running interactively, not in headless pytest
         #
 
-        assert (
-            np.max(np.any(screens[0:5, :, :], axis=0)) < 1.0 + 1e-6
-        )  # transmission < 1
-        net = np.sum(screens[0:4], axis=0)
+        assert screens.output_names == OUTPUT_SCREEN_NAMES
+        outputs = np.stack([screens[name] for name in OUTPUT_SCREEN_NAMES])
+        assert np.max(outputs) < 1.0 + 1e-6  # transmission < 1
+        net = np.sum(outputs, axis=0)
         assert np.allclose(net, 1.0)
 
     def test_pass_through_transmission_screens_multiplies_scene_by_each_output(
@@ -553,11 +566,14 @@ class TestGenerateInstrumentTransmission:
         cube = instr.generate_instrument_transmission(wavel_m=11e-6, plot=False)
 
         n_pix = 1001
-        assert cube.shape == (6, n_pix, n_pix)
-        assert np.all(cube[0] >= 0.0)
-        assert np.max(cube[0]) <= 1.0 + 1e-12
-        assert np.any(cube[4] != 0.0)
-        assert np.any(cube[5] != 0.0)
+        assert cube.names == (*OUTPUT_SCREEN_NAMES, "yy", "xx")
+        assert cube.cube.shape == (6, n_pix, n_pix)
+        assert cube.screen_shape == (n_pix, n_pix)
+        assert cube.angle_deg == 0.0 and cube.wavel_m == pytest.approx(11e-6)
+        assert np.all(cube["output_1_bright"] >= 0.0)
+        assert np.max(cube["output_1_bright"]) <= 1.0 + 1e-12
+        assert np.any(cube["yy"] != 0.0)
+        assert np.any(cube["xx"] != 0.0)
         assert mock_writeto.call_count == 0
 
     def test_writes_one_fits_per_angle_when_plot_true(self, transmission_config):
@@ -601,14 +617,15 @@ class TestGenerateInstrumentTransmission:
             assert hdul["OUTPUT_3_DARK"].header["BUNIT"] == ""
             assert hdul["YY_ARCSEC"].header["BUNIT"] == "arcsec"
             assert "y coordinate" in hdul["YY_ARCSEC"].header["QUANTITY"]
-            for i, hdu in enumerate(hdul[1:]):
-                np.testing.assert_allclose(hdu.data, cube[i])
+            for name in cube.names:
+                extname = f"{name.upper()}_ARCSEC" if name in ("yy", "xx") else name.upper()
+                np.testing.assert_allclose(hdul[extname].data, cube[name])
 
         # the coordinates are the sky grid, not rotated with the screens
         axis = (np.arange(101) - 50) * 10.7 / 1000.0
         xx, yy = np.meshgrid(axis, axis, indexing="xy")
-        np.testing.assert_allclose(cube[4], yy)
-        np.testing.assert_allclose(cube[5], xx)
+        np.testing.assert_allclose(cube["yy"], yy)
+        np.testing.assert_allclose(cube["xx"], xx)
 
     @patch("modules.core.instrumental.transmission.fits.writeto")
     def test_override_stellar_mask_reduces_center_transmission(
@@ -623,12 +640,11 @@ class TestGenerateInstrumentTransmission:
         cube = instr.generate_instrument_transmission(
             wavel_m=11e-6, override_stellar_mask=True, plot=False
         )
-        center = cube.shape[-1] // 2
-        # Cube order: 0/1 bright, 2/3 dark — stellar mask applies to darks only.
-        assert cube[0, center, center] == pytest.approx(1.0, rel=1e-3)
-        # assert cube[1, center, center] == pytest.approx(1.0, rel=1e-3)
-        assert cube[2, center, center] == pytest.approx(0.001, abs=1e-3)
-        assert cube[3, center, center] == pytest.approx(0.001, abs=1e-3)
+        center = cube.screen_shape[-1] // 2
+        # the stellar mask applies to the dark outputs only
+        assert cube["output_1_bright"][center, center] == pytest.approx(1.0, rel=1e-3)
+        assert cube["output_3_dark"][center, center] == pytest.approx(0.001, abs=1e-3)
+        assert cube["output_4_dark"][center, center] == pytest.approx(0.001, abs=1e-3)
 
     @pytest.mark.parametrize("wavel_m", [11e-6, "polychromatic"])
     @pytest.mark.parametrize("angle_deg", [0.0, 37.0, 90.0])
@@ -671,7 +687,7 @@ class TestGenerateInstrumentTransmission:
         norm = np.sum(amps) ** 2 if normalize else 1.0
         names = ["output_1_bright", "output_2_bright", "output_3_dark", "output_4_dark"]
         outputs = {o["name"]: o for o in array_def["outputs"]}
-        for t, name in enumerate(names):
+        for name in names:
             phi = np.deg2rad(outputs[name]["phase_vector_deg"])
             expected = np.full((lam.size, n_pix, n_pix), np.sum(amps**2))
             for j in range(len(amps)):
@@ -686,7 +702,7 @@ class TestGenerateInstrumentTransmission:
                         )
                     )
             expected /= norm
-            got = cube[t] if wavel_m == "polychromatic" else cube[t][None]
+            got = cube[name] if wavel_m == "polychromatic" else cube[name][None]
             np.testing.assert_allclose(got, expected, rtol=1e-10, atol=1e-12)
 
 
@@ -1021,7 +1037,7 @@ class TestDetectorEffects:
         mock_getdata.return_value = hot_map
         config = {
             "detector_systematics": {
-                "enabled": "hot_pixels",
+                "hot_pixels": "True",
                 "hot_pixels_2d_file": "/tmp/hot.fits",
             }
         }
@@ -1069,38 +1085,73 @@ class TestDetectorEffects:
     ):
         channel, det = channel_with_signal
         expose_plus_detector_effects(
-            {channel.name: channel}, [], t_frame=1.0 * u.s, n_readouts=3
+            {channel.name: channel}, [], t_frame=1.0 * u.s, n_readouts=3,
+            dc_rates=[0.1, 0.5],
         )
         expected = det.expose(channel.astroph_signal, 1.0 * u.s)
-        assert len(channel.readout_frames) == 3
-        for frames in channel.readout_frames:
-            assert frames.channel_name == channel.name
-            assert np.array_equal(frames.source_e["star"], expected.source_e["star"])
+        # one list of readouts per dark-current value
+        assert len(channel.readout_frames) == 2
+        for i_dc, frames_list in enumerate(channel.readout_frames):
+            assert len(frames_list) == 3
+            for frames in frames_list:
+                assert frames.channel_name == channel.name
+                assert frames.dc_index == i_dc
+                assert frames.dc_rate_e_pix_s == [0.1, 0.5][i_dc]
+                assert np.array_equal(
+                    frames.source_e["star"], expected.source_e["star"]
+                )
+        # the DC slices are independent copies
+        assert (
+            channel.readout_frames[0][0].systematics_e
+            is not channel.readout_frames[1][0].systematics_e
+        )
 
     @patch("modules.core.instrumental.effects.fits.getdata")
-    def test_build_detector_effects_keeps_order_and_skips_noise_params(
+    def test_build_detector_effects_uses_flags_in_signal_chain_order(
         self, mock_getdata, caplog
     ):
         mock_getdata.return_value = np.zeros((4, 4))
         config = {
+            "detector": {"read_noise": "6.0"},
             "detector_systematics": {
-                "enabled": "persistence, readnoise, hot_pixels, dark_current, "
-                "gain_variability",
+                # listed out of order on purpose; False and unset are off
+                "read_noise": "True",
+                "gain_variability": "yes",
+                "persistence": "True",
+                "shot_noise": "True",
+                "hot_pixels": "1",
+                "dark_current": "True",
+                "cosmic_rays": "False",
                 "hot_pixels_2d_file": "/tmp/hot.fits",
-            }
+            },
         }
-        effects = build_detector_effects(config)
+        with caplog.at_level("INFO"):
+            effects = build_detector_effects(config)
         assert [e.name for e in effects] == [
-            "persistence",
+            "dark_current",
             "hot_pixels",
+            "persistence",
+            "shot_noise",
             "gain_variability",
+            "read_noise",
         ]
-        assert "readnoise" in caplog.text
-        assert "dark_current" in caplog.text
+        assert "cosmic_rays" in caplog.text  # listed as off
+        assert "noiseless" not in caplog.text
 
-    def test_build_detector_effects_rejects_unknown_name(self):
-        with pytest.raises(ValueError, match="not found"):
-            build_detector_effects({"detector_systematics": {"enabled": "nope"}})
+    def test_build_detector_effects_rejects_old_enabled_list(self):
+        with pytest.raises(ValueError, match="no longer used"):
+            build_detector_effects({"detector_systematics": {"enabled": "hot_pixels"}})
+
+    def test_build_detector_effects_rejects_bad_flag_and_warns_unknown_key(
+        self, caplog
+    ):
+        with pytest.raises(ValueError, match="True or False"):
+            build_detector_effects({"detector_systematics": {"shot_noise": "maybe"}})
+        with caplog.at_level("WARNING"):
+            build_detector_effects({"detector_systematics": {"nope": "True"}})
+        assert "nope is not a registered detector effect" in caplog.text
+        # no noise effect on: warned that the readouts are noiseless
+        assert "noiseless" in caplog.text
 
     def test_build_detector_effects_empty_by_default(self):
         effects = build_detector_effects({})
@@ -1162,15 +1213,18 @@ class TestDetectorReadouts:
             assert hdul[0].header["TFRAME"] == 10.0
             assert hdul[0].header["QE"] == 0.8
             hdu = hdul["CH3DK"]
-            assert hdu.data.shape == (2, 2, 400, 400)  # (components, readouts, y, x)
+            # (dark-current values, components, readouts, y, x)
+            assert hdu.data.shape == (1, 3, 2, 400, 400)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (0, 0)
             assert hdu.header["BUNIT"] == "adu"
-            assert [hdu.header["COMP0"], hdu.header["COMP1"]] == [
+            assert (hdu.header["NDC"], hdu.header["DC0"]) == (1, 0.0)
+            assert [hdu.header[f"COMP{i}"] for i in range(3)] == [
                 "star",
                 SYSTEMATICS_KEY,
+                DARK_CURRENT_KEY,
             ]
-            frames = channels_with_frames["output_3_dark"].readout_frames[0]
-            assert np.allclose(hdu.data[0, 0], frames.source_e["star"] / 2.0)
+            frames = channels_with_frames["output_3_dark"].readout_frames[0][0]
+            assert np.allclose(hdu.data[0, 0, 0], frames.source_e["star"] / 2.0)
 
     def test_write_cutout_keeps_only_trace_bbox(self, channels_with_frames, tmp_path):
         file_name = str(tmp_path / "readouts_cutout.fits")
@@ -1181,13 +1235,13 @@ class TestDetectorReadouts:
         assert (y0, y1, x0, x1) == (100, 103, 300, 307)
         with fits.open(file_name) as hdul:
             hdu = hdul["CH3DK"]
-            assert hdu.data.shape == (2, 2, 3, 7)
+            assert hdu.data.shape == (1, 3, 2, 3, 7)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (100, 300)
             assert (hdu.header["FULLNY"], hdu.header["FULLNX"]) == (400, 400)
-            full = channel.readout_frames[0].source_e["star"] / 2.0
-            assert np.allclose(hdu.data[0, 0], full[y0:y1, x0:x1])
+            full = channel.readout_frames[0][0].source_e["star"] / 2.0
+            assert np.allclose(hdu.data[0, 0, 0], full[y0:y1, x0:x1])
             # nothing illuminated outside the cutout
-            assert np.isclose(hdu.data[0, 0].sum(), full.sum())
+            assert np.isclose(hdu.data[0, 0, 0].sum(), full.sum())
 
     @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
     def test_extract_from_cutout_matches_full_frame(
@@ -1206,8 +1260,6 @@ class TestDetectorReadouts:
         )
         kwargs = {
             "method": method,
-            "t_frame": 10.0 * u.s,
-            "dc_rates": [0.1],
             **make_extraction_kwargs(detector_geometry_config),
         }
         from_full = extract_spectra_from_readouts(
@@ -1222,14 +1274,15 @@ class TestDetectorReadouts:
         for ch_name, spectra in from_full.items():
             for comp, spectrum in spectra.items():
                 assert u.allclose(from_cutout[ch_name][comp], spectrum)
-            if method == "sharp_birchall":
-                assert u.allclose(
-                    channels_with_frames[ch_name].extracted_error_adu,
-                    errors_full[ch_name],
-                )
+            assert u.allclose(
+                channels_with_frames[ch_name].extracted_error_adu,
+                errors_full[ch_name],
+            )
 
     @staticmethod
-    def _ramp_channels(detector_geometry_config, read_noise="6.0"):
+    def _ramp_channels(
+        detector_geometry_config, read_noise="6.0", dc_rates=None, effects=None
+    ):
         config = {
             "detector": {
                 **detector_geometry_config["detector"],
@@ -1254,7 +1307,11 @@ class TestDetectorReadouts:
             channels[name] = channel
         # systematics grow with readout index, so readouts differ
         expose_plus_detector_effects(
-            channels, [_ReadoutRampEffect({})], t_frame=10.0 * u.s, n_readouts=3
+            channels,
+            [_ReadoutRampEffect({})] + list(effects or []),
+            t_frame=10.0 * u.s,
+            n_readouts=3,
+            dc_rates=dc_rates,
         )
         return channels
 
@@ -1280,8 +1337,13 @@ class TestDetectorReadouts:
         np.testing.assert_allclose(channel.extracted_x_col_pix, 300.5 + np.arange(7))
         np.testing.assert_allclose(channel.extracted_npix_eff, 3.0)  # rows summed
         assert channel.subsidiary_spectra_adu["star"] is star
-        assert channel.extracted_error_adu is None
-        for i, frames in enumerate(channel.readout_frames):
+        assert channel.extracted_vark_adu2 is None
+        error = channel.extracted_error_adu.value
+        for i, frames in enumerate(channel.readout_frames[0]):
+            # box-sum error: the weight variance (Poisson + read noise 6 e-, gain 2)
+            # summed over the box rows
+            variance = frames.recorded_e[100:103, 300:307] / 4.0 + 9.0
+            np.testing.assert_allclose(error[0, i], np.sqrt(variance.sum(axis=0)))
             image_adu = frames.source_e["star"] / 2.0
             assert np.isclose(star.value[0, i].sum(), image_adu.sum())
             # box sum: each column is the sum of the trace rows 100-102
@@ -1295,24 +1357,28 @@ class TestDetectorReadouts:
         assert systematics.value[0, 0].sum() < systematics.value[0, 2].sum()
 
     def test_sharp_birchall_matches_gaussian_profile_solution_per_dc(
-        self, detector_geometry_config, tmp_path, caplog, make_extraction_kwargs
+        self, detector_geometry_config, tmp_path, make_extraction_kwargs
     ):
-        channels = self._ramp_channels(detector_geometry_config, read_noise="6.0")
+        dc_rates = [0.1, 0.5]
+        channels = self._ramp_channels(
+            detector_geometry_config,
+            read_noise="6.0",
+            dc_rates=dc_rates,
+            effects=[DarkCurrentEffect({})],
+        )
         file_name = str(tmp_path / "readouts.fits")
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
-        dc_rates = [0.1, 0.5]
         kwargs = make_extraction_kwargs(detector_geometry_config, sigma_y=0.5)
-        with caplog.at_level("WARNING"):
-            extracted = extract_spectra_from_readouts(
-                channels, file_name, t_frame=10.0 * u.s, dc_rates=dc_rates, **kwargs
-            )
-        assert "modelled from noiseless readout frames" in caplog.text
+        extracted = extract_spectra_from_readouts(
+            channels, file_name, dc_rates=dc_rates, **kwargs
+        )
 
         channel = channels["output_3_dark"]
         star = extracted["output_3_dark"]["star"]
         systematics = extracted["output_3_dark"][SYSTEMATICS_KEY]
+        dark = extracted["output_3_dark"][DARK_CURRENT_KEY]
         error = channel.extracted_error_adu
-        assert star.shape == systematics.shape == error.shape == (2, 3, 7)
+        assert star.shape == systematics.shape == dark.shape == error.shape == (2, 3, 7)
         assert error.unit == u.adu
         assert channel.extracted_vark_adu2.shape == (2, 3, 7)
 
@@ -1325,16 +1391,22 @@ class TestDetectorReadouts:
         np.testing.assert_allclose(channel.extracted_npix_eff, 1.0 / np.sum(phi**2))
         gain, t, rn = 2.0, 10.0, 6.0
         for i_dc, dc in enumerate(dc_rates):
-            for i, frames in enumerate(channel.readout_frames):
+            for i, frames in enumerate(channel.readout_frames[i_dc]):
                 star_adu = frames.source_e["star"][y0:y1, x0:x1] / gain
-                sys_adu = frames.systematics_e[y0:y1, x0:x1] / gain
-                total_e = (star_adu + sys_adu) * gain
-                sigma2 = (total_e + dc * t) / gain**2 + (rn / gain) ** 2
+                dark_adu = frames.dark_e[y0:y1, x0:x1] / gain
+                np.testing.assert_allclose(dark_adu, dc * t / gain)
+                # noiseless frames: the weights' variance is that of the recorded
+                # (= expected) charge, dark charge included
+                total_e = frames.total_e[y0:y1, x0:x1]
+                sigma2 = total_e / gain**2 + (rn / gain) ** 2
                 # per column: flux = sum(phi D / s^2) / sum(phi^2 / s^2),
                 # error^2 = 1 / sum(phi^2 / s^2): no rebinning, no bin fractions
                 denom = np.sum(phi**2 / sigma2, axis=0)
                 np.testing.assert_allclose(
                     star.value[i_dc, i], np.sum(phi * star_adu / sigma2, axis=0) / denom
+                )
+                np.testing.assert_allclose(
+                    dark.value[i_dc, i], np.sum(phi * dark_adu / sigma2, axis=0) / denom
                 )
                 np.testing.assert_allclose(error.value[i_dc, i] ** 2, 1.0 / denom)
         # more dark current, larger errors
@@ -1370,13 +1442,11 @@ class TestDetectorReadouts:
         extracted = extract_spectra_from_readouts(
             channels,
             file_name,
-            t_frame=10.0 * u.s,
-            dc_rates=[0.1],
             **make_extraction_kwargs(config, n_bins=5, center_y=101.0, sigma_y=0.2),
         )
         channel = channels["output_3_dark"]
         star = extracted["output_3_dark"]["star"].value[0, 0]
-        image_adu = channel.readout_frames[0].source_e["star"] / 2.0
+        image_adu = channel.readout_frames[0][0].source_e["star"] / 2.0
         # flux: each column's total, to the profile-mismatch bias
         np.testing.assert_allclose(star, image_adu.sum(axis=0)[300:311], rtol=1e-5)
         np.testing.assert_allclose(star.sum(), image_adu.sum(), rtol=1e-5)
@@ -1399,8 +1469,6 @@ class TestDetectorReadouts:
                 channels_with_frames,
                 file_name,
                 method=method,
-                t_frame=10.0 * u.s,
-                dc_rates=[0.1],
                 **make_extraction_kwargs(detector_geometry_config),
             )
             assert extracted["output_3_dark"]["star"].shape == (1, 2, 7)
@@ -1439,21 +1507,27 @@ class TestTrueReadouts:
         with fits.open(perfect) as hdul:
             assert hdul[0].header["PERFECT"] is True
             assert hdul["CH3DK"].header["PERFECT"] is True
-            per_source = np.asarray(hdul["CH3DK"].data)  # (n_comp, n_read, ny, nx)
+            # (n_dc, n_comp, n_read, ny, nx)
+            per_source = np.asarray(hdul["CH3DK"].data)
             y0x0 = (hdul["CH3DK"].header["Y0"], hdul["CH3DK"].header["X0"])
         with fits.open(written["output_3_dark"]) as hdul:
             header = hdul[0].header
             assert header["TRUERDT"] is True
+            assert header["NOISY"] is False
             assert header["CHANNEL"] == "CH3DK"
             assert header["ANGLE"] == 30.0
             assert (header["Y0"], header["X0"]) == y0x0
             assert any("No noise" in str(c) for c in header["COMMENT"])
-            np.testing.assert_array_equal(hdul[0].data, per_source.sum(axis=0))
+            # no noise drawn: recorded = expected = the sum of the components
+            np.testing.assert_allclose(hdul[0].data, per_source.sum(axis=1))
+            np.testing.assert_allclose(hdul["EXPECTED"].data, per_source.sum(axis=1))
 
     def test_extraction_of_true_readout_and_sim_truth(
         self, detector_geometry_config, tmp_path, make_extraction_kwargs, caplog
     ):
-        channels = TestDetectorReadouts._ramp_channels(detector_geometry_config)
+        channels = TestDetectorReadouts._ramp_channels(
+            detector_geometry_config, dc_rates=[0.1, 0.5]
+        )
         perfect = str(tmp_path / "perfect.fits")
         write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
         true_files = write_true_readouts(
@@ -1463,7 +1537,6 @@ class TestTrueReadouts:
             extracted = extract_spectra_from_readouts(
                 channels,
                 perfect,
-                t_frame=10.0 * u.s,
                 dc_rates=[0.1, 0.5],
                 true_readout_files=true_files,
                 **make_extraction_kwargs(detector_geometry_config),
@@ -1477,11 +1550,146 @@ class TestTrueReadouts:
         # sim truth: per-source column sums of the noiseless frames, no extraction
         with fits.open(perfect) as hdul:
             data = np.asarray(hdul["CH3DK"].data)
-            comps = [hdul["CH3DK"].header[f"COMP{i}"] for i in range(data.shape[0])]
+            comps = [hdul["CH3DK"].header[f"COMP{i}"] for i in range(data.shape[1])]
         for i, comp in enumerate(comps):
             np.testing.assert_allclose(
-                channel.sim_truth_adu[comp].value, data[i].sum(axis=-2)
+                channel.sim_truth_adu[comp].value, data[:, i].sum(axis=-2)
             )
+
+    @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
+    def test_noisy_true_readout_scatter_matches_analytic_error(
+        self, tmp_path, make_extraction_kwargs, method, caplog
+    ):
+        # small detector, one channel, many readouts: shot noise of star + dark
+        # charge, and read noise, drawn on the 2D frames
+        config = {
+            "detector": {
+                "size_y": "64",
+                "size_x": "300",
+                "trace_start_pixel": "30, 20",
+                "pitch_pix": "25",
+                "pix_per_wavel_bin": "2.2",
+                "pix_spectral_width": "3",
+                "quantum_efficiency": "0.8",
+                "gain": "2.0",
+                "read_noise": "5.0",
+            },
+            "detector_systematics": {
+                "seed": "11",
+                "dark_current": "True",
+                "shot_noise": "True",
+                "read_noise": "True",
+            },
+        }
+        channel = OutputChannel(name="output_3_dark")
+        _attach_detector_footprint(channel, config, n_bins=3)
+        channel.astroph_signal["star"] = {
+            "flux_astro_1d_interpolated_ph_sec_pixel": np.array([20.0, 40.0, 60.0])
+            * u.ph
+            / (u.s * u.pix)
+        }
+        channels = {channel.name: channel}
+        effects = build_detector_effects(config)
+        for effect in effects:
+            effect.begin_angle(0)
+        expose_plus_detector_effects(
+            channels, effects, t_frame=10.0 * u.s, n_readouts=60, dc_rates=[0.0, 5.0]
+        )
+        perfect = str(tmp_path / "perfect.fits")
+        write_detector_readouts(channels, perfect, t_frame=10.0 * u.s)
+        true_files = write_true_readouts(
+            channels, lambda ch: str(tmp_path / f"true_{ch}.fits"), t_frame=10.0 * u.s
+        )
+        with fits.open(true_files[channel.name]) as hdul:
+            assert hdul[0].header["NOISY"] is True
+            assert not np.array_equal(hdul[0].data, hdul["EXPECTED"].data)
+        with caplog.at_level("INFO"):
+            extracted = extract_spectra_from_readouts(
+                channels,
+                perfect,
+                method=method,
+                true_readout_files=true_files,
+                noise_model={"shot_noise": True, "read_noise_e": 5.0},
+                **make_extraction_kwargs(config, center_y=31.5),
+            )
+        assert "rms of (measured - expected) / analytic error" in caplog.text
+        expected = sum(spec.value for spec in extracted[channel.name].values())
+        measured = channel.extracted_readout_adu.value
+        sigma = channel.extracted_error_analytic_adu.value
+        assert measured.shape == expected.shape == sigma.shape == (2, 60, 7)
+        for i_dc in range(2):
+            pulls = (measured[i_dc] - expected[i_dc]) / sigma[i_dc]
+            # 420 samples: the scatter matches the analytic error to a few percent
+            assert np.sqrt(np.mean(pulls**2)) == pytest.approx(1.0, abs=0.1)
+            assert abs(np.mean(pulls)) < 0.2
+        # more dark current: more noise
+        assert np.all(sigma[1] > sigma[0])
+        # the extraction's own error (from the recorded frame) is close to it
+        np.testing.assert_allclose(
+            channel.extracted_error_adu.value, sigma, rtol=0.2
+        )
+
+    def test_effect_maps_cube_has_true_readout_then_each_effect(
+        self, detector_geometry_config, tmp_path
+    ):
+        config = {
+            "detector": {**detector_geometry_config["detector"], "read_noise": "4.0"},
+            "detector_systematics": {"seed": "3"},
+        }
+        effects = [
+            DarkCurrentEffect(config),
+            _HalfGainEffect(config),
+            ShotNoiseEffect(config),
+            ReadNoiseEffect(config),
+        ]
+        for effect in effects:
+            effect.begin_angle(0)
+        channels = TestDetectorReadouts._ramp_channels(
+            detector_geometry_config, dc_rates=[0.0, 2.0], effects=effects
+        )
+        effect_files = {}
+        true_files = write_true_readouts(
+            channels,
+            lambda ch: str(tmp_path / f"true_{ch}.fits"),
+            t_frame=10.0 * u.s,
+            header_cards={"ANGLE": 30.0},
+            effects_file_name_for_channel=lambda ch: effect_files.setdefault(
+                ch, str(tmp_path / f"effects_{ch}.fits")
+            ),
+        )
+        assert set(effect_files) == {"CH1BR", "CH2BR", "CH3DK", "CH4DK"}
+        with fits.open(true_files["output_3_dark"]) as hdul:
+            true_readout = np.asarray(hdul[0].data)
+        with fits.open(effect_files["CH3DK"]) as hdul:
+            header, cube = hdul[0].header, np.asarray(hdul[0].data)
+        names = ["true_readout", "toy_ramp", "dark_current", "toy_half_gain",
+                 "shot_noise", "read_noise"]
+        kinds = ["true_readout", "additive", "additive", "multiplicative",
+                 "additive", "additive"]
+        assert header["NSLICE"] == len(names)
+        assert [header[f"SLICE{i}"] for i in range(len(names))] == names
+        assert [header[f"KIND{i}"] for i in range(len(names))] == kinds
+        assert header["BUNIT3"] == "dimensionless" and header["BUNIT2"] == "adu"
+        assert header["ANGLE"] == 30.0 and header["NDC"] == 2
+        # (n_slices, n_dc, n_readouts, ny, nx) on the true readout's cutout
+        assert cube.shape == (len(names),) + true_readout.shape
+        np.testing.assert_array_equal(cube[0], true_readout)
+        gain = 2.0
+        np.testing.assert_allclose(cube[2, 0], 0.0)  # DC 0
+        np.testing.assert_allclose(cube[2, 1], 2.0 * 10.0 / gain)  # dc * t / gain
+        np.testing.assert_allclose(cube[3], 0.5)  # the factor map
+        # read noise: zero mean, sigma 4 e- = 2 ADU
+        assert cube[5].std() == pytest.approx(4.0 / gain, rel=0.3)
+        # the effects rebuild the readout: (exposed + ramp + dark) * 0.5 + noise
+        channel = channels["output_3_dark"]
+        y0, y1, x0, x1 = channel.detector.footprint_bbox()
+        for i_dc in range(2):
+            for r, frames in enumerate(channel.readout_frames[i_dc]):
+                star = frames.source_e["star"][y0:y1, x0:x1] / 0.5 / gain
+                rebuilt = (star + cube[1, i_dc, r] + cube[2, i_dc, r]) * cube[
+                    3, i_dc, r
+                ] + cube[4, i_dc, r] + cube[5, i_dc, r]
+                np.testing.assert_allclose(rebuilt, cube[0, i_dc, r], atol=1e-9)
 
     def test_no_true_readout_leaves_it_none(
         self, channels_with_frames_factory, tmp_path, make_extraction_kwargs
@@ -1524,8 +1732,6 @@ class TestTrueReadouts:
         extracted = extract_spectra_from_readouts(
             channels,
             perfect,
-            t_frame=10.0 * u.s,
-            dc_rates=[0.1],
             true_readout_files=true_files,
             **kwargs,
         )
@@ -1545,7 +1751,7 @@ class TestTrueReadouts:
         images, origins = {}, {}
         for name, file_name in true_files.items():
             with fits.open(file_name) as hdul:
-                images[name] = np.asarray(hdul[0].data[0])
+                images[name] = np.asarray(hdul[0].data[0, 0])
                 origins[name] = (hdul[0].header["Y0"], hdul[0].header["X0"])
         out = tmp_path / "true_readout.png"
         plot_true_readouts(images, origins, str(out), angle_deg=0.0)
@@ -1621,6 +1827,15 @@ class TestGaussianTraceProfile:
             gaussian_trace_profile(5, 96, 98.0, 0.0, on_trace)
 
 
+class _HalfGainEffect(MultiplicativeEffect):
+    """Toy multiplicative effect: halves all the charge."""
+
+    name = "toy_half_gain"
+
+    def factor(self, frames, readout_index):
+        return 0.5
+
+
 class _ReadoutRampEffect(DetectorEffect):
     """Toy additive effect: adds (readout_index + 1) e- to every pixel."""
 
@@ -1628,3 +1843,61 @@ class _ReadoutRampEffect(DetectorEffect):
 
     def apply(self, frames, readout_index):
         frames.systematics_e += readout_index + 1.0
+
+
+class TestTransmissionScreens:
+    @staticmethod
+    def _screens(names=None, angle_deg=10.0):
+        names = names or (*OUTPUT_SCREEN_NAMES, "yy", "xx")
+        # screen i is filled with (i + 1): easy to tell apart
+        cube = np.stack([np.full((3, 3), i + 1.0) for i in range(len(names))])
+        return TransmissionScreens(cube, names, angle_deg=angle_deg)
+
+    def test_lookup_by_name_only(self):
+        screens = self._screens()
+        assert np.all(screens["output_3_dark"] == 3.0)
+        assert "yy" in screens and "nope" not in screens
+        assert list(screens) == [*OUTPUT_SCREEN_NAMES, "yy", "xx"]
+        with pytest.raises(TypeError, match="by name"):
+            screens[2]  # pylint: disable=pointless-statement
+        with pytest.raises(KeyError, match="nope"):
+            screens["nope"]  # pylint: disable=pointless-statement
+
+    def test_names_must_match_slices_and_be_unique(self):
+        with pytest.raises(ValueError, match="screen names"):
+            TransmissionScreens(np.zeros((3, 2, 2)), ["a", "b"])
+        with pytest.raises(ValueError, match="unique"):
+            TransmissionScreens(np.zeros((2, 2, 2)), ["a", "a"])
+
+    def _scene(self):
+        return {"star": np.ones((2, 3, 3)) * u.ph / (u.um * u.m**2 * u.s)}
+
+    def _pass(self, screens, fyi_angle=10.0):
+        sources = {"star": {}}
+        pass_through_transmission_screens(
+            {},
+            sources,
+            ["star"],
+            fyi_angle=fyi_angle,
+            source_dict_pre_screen=self._scene(),
+            transmission_screens=screens,
+            keep_sky_cubes=False,
+        )
+        return sources["star"]["flux_integrated_post_screen_ph_sec_m2_um"]
+
+    def test_each_output_gets_its_own_screen_whatever_the_slice_order(self):
+        names = ("xx", "output_4_dark", "output_2_bright", "yy", "output_1_bright",
+                 "output_3_dark")
+        flux = self._pass(self._screens(names))
+        # 9 sky pixels of 1 ph x the screen value (its slice index + 1)
+        for name in OUTPUT_SCREEN_NAMES:
+            expected = 9.0 * (names.index(name) + 1)
+            assert np.allclose(flux[name].value, expected), name
+
+    def test_refuses_unnamed_wrong_angle_or_incomplete_screens(self):
+        with pytest.raises(TypeError, match="TransmissionScreens"):
+            self._pass(np.ones((6, 3, 3)))
+        with pytest.raises(ValueError, match="made for angle 10.0"):
+            self._pass(self._screens(), fyi_angle=20.0)
+        with pytest.raises(KeyError, match="output_4_dark"):
+            self._pass(self._screens(names=(*OUTPUT_SCREEN_NAMES[:3], "yy")))

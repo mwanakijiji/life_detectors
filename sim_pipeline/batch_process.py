@@ -50,11 +50,7 @@ from modules.core.calculator.extracted_cube import (
     read_binned_photoelectron_cube,
 )
 
-# S/N is disabled for now; kept importable (tests patch it) until it is rebuilt
-# pylint: disable-next=unused-import
-from modules.core.calculator.snr_from_hdf5 import (  # noqa: F401
-    calculate_s2n_post_rotation,
-)
+from modules.core.calculator.snr_from_hdf5 import calculate_s2n_post_rotation
 from modules.core.instrumental.channels import FITS_CHANNEL_NAMES
 from modules.core.instrumental.effects import reset_each_angle_from_config
 from modules.core.instrumental.pipeline import InstrumentDepTerms
@@ -89,6 +85,7 @@ from modules.utils.helpers.output_dirs import (
     FYI,
     INTERMEDIATE,
     OUTPUT_SUBDIRS,
+    SNR,
     assert_no_previous_outputs,
     fyi_plot_path,
     make_run_root,
@@ -426,10 +423,12 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
 
     # generate the transmission screens specific to this angle (one per output)
     logger.info("Generating transmission screens ... ")
-    # ( returns numpy array with slices (ch1, ch2, ch3, ch4, grad_y, grad_x),
-    #   shape (6, n_pix, n_pix), or (6, n_wavel, n_pix, n_pix) if
+    # ( returns TransmissionScreens: one screen per output, looked up by name
+    #   ("output_1_bright", ..., "output_4_dark"; plus the "yy" / "xx" sky
+    #   coordinates), each (n_pix, n_pix), or (n_wavel, n_pix, n_pix) if
     #   [telescope] transmission_wavel_m = polychromatic (one screen per
-    #   wavelength of the scene cubes) )
+    #   wavelength of the scene cubes); tagged with angle_deg, which
+    #   pass_through_transmission_screens checks )
     # ( screens from the aperture-array YAML phases, normalised, rotated by
     #   angle_deg (exactly, by rotating the aperture positions); dark outputs
     #   get a small manual stellar mask if override_stellar_mask )
@@ -539,11 +538,15 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         "Exposing detector to science signal and stamping detector effects to readout frames ..."
         )
     # ( per channel and readout ([observation] N_int_per_angle): exposes the
-    #   detector for t_int_frame (DetectorFrames: source_e, systematics_e,
-    #   total_e, plus time_s / angle_index / readout_index / wavel_um) and runs
-    #   each effect; stores channel.readout_frames )
-    # FYI out: log "Applied <n> detector effect(s) over <n> readout(s) for
-    #          <channel>"
+    #   detector for t_int_frame (the noiseless dispersed signal), then, once per
+    #   [detector] dark-current value, runs every effect switched on in
+    #   [detector_systematics], in signal-chain order: dark charge, systematics,
+    #   the shot-noise (Poisson) and read-noise (Gaussian) draws, ... (DetectorFrames:
+    #   per-component expectations source_e, systematics_e, dark_e, total_e, and
+    #   the realization measured_e; plus time_s / angle_index / readout_index /
+    #   dc_index / wavel_um); stores channel.readout_frames[i_dc][i_readout] )
+    # FYI out: log "Applied <n> detector effect(s) (<names>) over <n> readout(s) x
+    #          <n> dark-current value(s) for <channel>"
     instrument_dep_terms.expose_plus_detector_effects(angle_index=i_angle)
 
     # write the detector readouts to FITS (one HDU per output channel):
@@ -558,8 +561,9 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             full_example_file_name,
         )
         # ( writes the full detector frames (first angle only); HDUs CH1BR,
-        #   CH2BR, CH3DK, CH4DK, each (n_components, n_readouts, ny, nx) in
-        #   ADU; header COMP0.., GAIN, TFRAME, ANGLE, QE )
+        #   CH2BR, CH3DK, CH4DK, each (n_dc, n_components, n_readouts, ny, nx)
+        #   noiseless expectations in ADU; header NDC, DC0.., COMP0.., GAIN,
+        #   TFRAME, ANGLE, QE )
         # FYI out: {int}perfect_astro_sig_readout_full_example_qe_<qe>.fits;
         #          log "Wrote detector readouts to ..." (+ size, below)
         instrument_dep_terms.write_detector_readouts(
@@ -588,23 +592,32 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         readouts_file_name,
     )
     # ( same as above, but only the trace's bounding box plus [detector]
-    #   buffer_footprint (header Y0, X0, BUFFY, BUFFX, FULLNY, FULLNX); each source
-    #   in its own noiseless frame (header PERFECT = True): for checking, NOT what
-    #   a detector readout looks like; remembered as the file the extraction reads )
+    #   buffer_footprint (header Y0, X0, BUFFY, BUFFX, FULLNY, FULLNX); each
+    #   component (sources, instrum_systematics, dark_current) in its own noiseless
+    #   frame (header PERFECT = True): for checking, NOT what a detector readout
+    #   looks like; remembered as the file the extraction reads )
     # FYI out: {int}perfect_astro_sig_readout_angle_<angle>_qe_<qe>.fits;
     #          log "Wrote per-source (perfect, noiseless; for checking only) ..."
     instrument_dep_terms.write_detector_readouts(
         readouts_file_name, header_cards=header_cards, cutout=True
     )
 
-    # the true readout of each channel: all ADU contributions summed, as a detector
-    # records it (no noise or dark current yet); the extraction also extracts these
-    # ( one cutout FITS per channel, PRIMARY (n_readouts, ny, nx) ADU, header
-    #   TRUERDT = True, same Y0/X0 geometry as the per-source file )
+    # the true readout of each channel: what the detector records (every source,
+    # the systematics, the dark charge and the noise draws); the extraction also
+    # extracts these
+    # ( one cutout FITS per channel, PRIMARY (n_dc, n_readouts, ny, nx) ADU, the
+    #   recorded frames, and EXPECTED (the same, noiseless); header TRUERDT = True,
+    #   NOISY, NDC, DC0.., same Y0/X0 geometry as the per-source file )
     # FYI out: {int}true_readout_angle_<angle>_qe_<qe>_<CH1BR|CH2BR|CH3DK|CH4DK>.fits;
+    #          {int}true_readout_effects_angle_<angle>_qe_<qe>_<channel>.fits: PRIMARY
+    #          (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout (ADU),
+    #          then one slice per detector effect in the order applied (header SLICEi
+    #          = name, KINDi = additive / multiplicative, BUNITi): multiplicative =
+    #          factor map, additive = change to the recorded frame (ADU);
+    #          log "Wrote effect maps (<channel>: true readout + ...) to ...";
     #          log "Wrote true readout (<channel>) to ...";
     #          plot only: {fyi}<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png
-    #          (one panel per channel, readout 0, log colour scale)
+    #          (one panel per channel, first DC value, readout 0, log colour scale)
     instrument_dep_terms.write_true_readouts(
         angle_deg, qe, header_cards=header_cards, plot=plot
     )
@@ -614,8 +627,11 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     logger.info("Extracting spectra from detector readouts ...")
     # ( reads the cutout FITS back and extracts, per channel and component,
     #   spectra of shape (n_dc, n_readouts, n_bins) in ADU, one slice per
-    #   [detector] dark-current value; sets subsidiary_spectra_adu, and (S&B
-    #   only) extracted_errors_adu = {"error", "vark"}; sets
+    #   [detector] dark-current value, weighted with a variance image estimated
+    #   from the recorded (noisy) frame; sets subsidiary_spectra_adu, and
+    #   extracted_errors_adu = {"error" (reported by the extraction),
+    #   "error_analytic" (the noise drawn, propagated analytically: a check),
+    #   "vark" (S&B only)}; sets
     #   extracted_spectra_adu[channel] = {"per_column", "binned"}: the true
     #   readout's spectrum per detector column and rebinned into the
     #   wavelength bins;
@@ -625,9 +641,10 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #   "wavel_hi", "width", "spectra_adu", "spectra_adu_per_um", "error_adu",
     #   "error_adu_per_um"} )
     # FYI out: log "Extracted spectra (<method>) from detector readouts in ...";
-    #          WARNING that S&B variances are modelled from noiseless frames;
-    #          WARNING if several read-noise values; WARNING "Sharp & Birchall
-    #          solve failed in column ..." on singular columns;
+    #          log per channel "measured spectrum vs its noiseless expectation:
+    #          rms of (measured - expected) / analytic error = ..." (~1 if the
+    #          noise draws match the analytic noise model); WARNING "Sharp &
+    #          Birchall solve failed in column ..." on singular columns;
     #          log "Read wavelength solution (<n> bins, ...) from ..." (or
     #          WARNING "Wavelength solution file ... not found" -> channel
     #          bins used);
@@ -647,10 +664,11 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #   with dc_rates, bin geometry (npix, center, width, edges), the
     #   wavelength solution used (x_start_pix, x_end_pix, wavel_per_column;
     #   attr wavel_solution_file), <channel>/<component> (n_dc, n_read,
-    #   n_bins) in ADU, __error_total, __vark_total, the true readout's
-    #   spectrum (__extracted_adu per column, __extracted_binned_adu and
-    #   __extracted_binned_error_adu per wavelength bin), and the same in
-    #   electrons under <channel>/__electrons/ )
+    #   n_bins) in ADU, __error_total, __error_analytic, __vark_total, the true
+    #   readout's (measured) spectrum (__extracted_adu per column,
+    #   __extracted_binned_adu, __extracted_binned_error_adu and
+    #   __extracted_binned_error_analytic_adu per wavelength bin), and the same in
+    #   electrons under <channel>/__electrons/; attr detector_effects )
     # FYI out: {int}angle_<angle>_qe_<qe>.hdf5;
     #          log "Recorded angle ...: extracted spectra in <file>:<group>"
     record_info_at_angle_and_qe(
@@ -664,6 +682,9 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         extracted_errors_adu=instrument_dep_terms.extracted_errors_adu,
         extraction_method=instrument_dep_terms.extraction_method,
         wavel_solution=instrument_dep_terms.wavel_solution,
+        detector_effect_names=[
+            effect.name for effect in instrument_dep_terms.detector_effects
+        ],
     )
 
 
@@ -974,10 +995,12 @@ def run_single_calculation(
         logger.info("Passing astrophysical flux through telescope aperture...")
         # ( holds the instrument-side state: sources_astroph, prop_dict, the four
         #   OutputChannels (with geometric wavelength bins from [detector] spec_res),
-        #   detector effects ([detector_systematics] enabled) and instrument
-        #   backgrounds ([instrument_backgrounds] enabled) )
-        # FYI out: "Loaded <effect> map from ..." per file-based effect; WARNING if
-        #          read noise / dark current are listed as systematics
+        #   detector effects (one boolean per effect in [detector_systematics],
+        #   run in signal-chain order) and instrument backgrounds
+        #   ([instrument_backgrounds] enabled) )
+        # FYI out: "Loaded <effect> map from ..." per file-based effect; log
+        #          "Detector effects on (in signal-chain order): ...; off: ...";
+        #          WARNING if no noise is drawn (shot_noise and read_noise off)
         instrument_dep_terms = InstrumentDepTerms(
             config = config,
             sources_astroph = sources_astroph,
@@ -1028,8 +1051,9 @@ def run_single_calculation(
         # ( reads every {int}angle_*_qe_<qe>.hdf5 of this run (one at a time, sorted by
         #   angle) and stacks them; returns the written paths )
         # FYI out: {counts}extracted_cube_qe_<qe>_dc_<dc>.fits per DC value:
-        #          PRIMARY total (n_bins, n_readouts_total, 4) ADU, one HDU per
-        #          component, DARK_CURRENT, ERROR, WAVELENGTH and READOUTS tables;
+        #          PRIMARY measured (noisy) spectra (n_cols, n_readouts_total, 4)
+        #          ADU, one HDU per component (noiseless; incl. DARK_CURRENT),
+        #          EXPECTED, ERROR, ERROR_ANALYTIC, WAVELENGTH, BINS and READOUTS;
         #          log "Wrote extracted-spectra cube ..., shape ..." per file;
         #          WARNING "No angle HDF5 files for QE ..." if none found
         cube_file_names = assemble_extracted_spectra_cubes(
@@ -1046,10 +1070,11 @@ def run_single_calculation(
         #   {int}angle_*_qe_<qe>.hdf5 of this run, sorted by angle; time axis = one
         #   sample per readout, frames back to back )
         # out:     {counts}binned_photoelectron_cube_qe_<qe>_dc_<dc>.fits per DC value:
-        #          PRIMARY (n_bins, n_times, 4) e- (no noise, no dark current; the
-        #          same for every DC), ERROR (S&B; depends on DC), WAVELENGTH and
-        #          TIME tables; log "Wrote binned photoelectron cube ..., shape ..."
-        # FYI out: plot only, first DC (the counts do not depend on DC):
+        #          PRIMARY (n_bins, n_times, 4) e- (measured: with the dark charge
+        #          and this DC value's noise draws), ERROR, ERROR_ANALYTIC,
+        #          WAVELENGTH and TIME tables; log "Wrote binned photoelectron cube
+        #          ..., shape ..."
+        # FYI out: plot only, first DC:
         #          {fyi}<YYYYMMDDHHMMSS>_binned_photoelectron_cube_qe_<qe>.png
         #          (one 2D panel per channel: wavelength (y) vs. time (x), log colour)
         photoelectron_cube_file_names = assemble_binned_photoelectron_cubes(
@@ -1091,6 +1116,7 @@ def run_single_calculation(
             "    full-frame per-source example readouts: %s\n"
             "    per-source readout cutouts, for checking (one per angle): %s\n"
             "    true readout cutouts (one per angle and channel): %s\n"
+            "    true readout + effect-map cubes (one per angle and channel): %s\n"
             "  counts-vs-time products (cubes, 2D plots): %s\n"
             "    extracted-spectra cubes: %s\n"
             "    binned photoelectron cubes (wavelength, time, channel): %s",
@@ -1104,6 +1130,7 @@ def run_single_calculation(
             ),
             "perfect_astro_sig_readout_angle_*_qe_" + f"{qe:04.2f}.fits",
             "true_readout_angle_*_qe_" + f"{qe:04.2f}_<channel>.fits",
+            "true_readout_effects_angle_*_qe_" + f"{qe:04.2f}_<channel>.fits",
             output_dir(config, COUNTS_TIME),
             ", ".join(os.path.basename(f) for f in cube_file_names) or "none",
             ", ".join(os.path.basename(f) for f in photoelectron_cube_file_names)
@@ -1114,11 +1141,21 @@ def run_single_calculation(
         logger.info("Skipping simulation ...")
 
     if calculate_s2n:
-        # S/N reads the chopped (output 3 - output 4) tables, which are removed for now
-        # (when rebuilt: read {int}, write to {snr} via output_dir(config, "snr"))
-        logger.warning(
-            "[tasks] calculate_s2n_post_rotation is enabled, but S/N is disabled while "
-            "chopping is removed; skipping calculate_s2n_post_rotation"
+        logger.info("Calculating S/N of the chopped dark outputs ...")
+        # ( reads every {int}angle_*_qe_<qe>.hdf5, chops output_3_dark - output_4_dark
+        #   per wavelength bin and readout, and computes, per DC value, the empirical
+        #   S/N from the noisy chopped time series (the final data product; a stub
+        #   returning NaN for now) and the analytic matched-filter S/N (a check);
+        #   returns the S2NCube )
+        # FYI out: log "SNR_tot for dc_<dc>_qe_<qe>: empirical ...; analytic check
+        #          ..."; WARNING that the empirical S/N is a stub;
+        #          {snr}qe_<qe>_s2n_cube.hdf5 / .pkl (snr, snr_analytic, ...);
+        #          plot only: {snr}SNR_analytic_check_vs_wavelength_<dc_qe>_....png
+        #          (and SNR_vs_wavelength_... once the empirical S/N has values)
+        calculate_s2n_post_rotation(
+            output_dir(config, INTERMEDIATE),
+            config,
+            save_cube_path_stem=output_dir(config, SNR),
         )
     else:
         logger.info("Not calculating S/N from HDF5 files.")

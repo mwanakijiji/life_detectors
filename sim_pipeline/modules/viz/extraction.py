@@ -172,7 +172,7 @@ def _channel_curves(entry: dict, block: str, i_dc: int, i_readout: int):
     curves = []
     if block in ("sim_truth", "sim_extracted"):
         if block == "sim_truth":
-            spectra, tag, dc = entry.get("sim_truth_adu") or {}, "sim truth", None
+            spectra, tag, dc = entry.get("sim_truth_adu") or {}, "sim truth", i_dc
         else:
             spectra, tag, dc = entry["spectra_adu"], "sim extracted", i_dc
         if not spectra:
@@ -191,7 +191,7 @@ def _channel_curves(entry: dict, block: str, i_dc: int, i_readout: int):
     readout = entry.get("extracted_readout_adu")
     if readout is not None:
         values = _value_adu(readout, i_dc, i_readout)
-        label = "extracted (true readout)"
+        label = "extracted (true readout: measured, with noise)"
     else:
         # no true readout given: the sum of the per-source extractions (identical
         # for this linear extraction)

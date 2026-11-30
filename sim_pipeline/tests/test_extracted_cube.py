@@ -43,29 +43,62 @@ def _per_dc(fn, angle, i_ch):
     )
 
 
+def _dark_value(i_dc):
+    # the dark_current component (extracted from its own frame): grows with DC
+    return 3.0 * DC_RATES[i_dc]
+
+
+def _measured_value(angle_deg, readout, channel_index, wavel_bin, i_dc):
+    # the measured (noisy) spectrum: the expectation plus a "noise" offset
+    return (
+        _star_value(angle_deg, readout, channel_index, wavel_bin, i_dc)
+        + 0.5
+        + _dark_value(i_dc)
+        + 0.01 * (wavel_bin + 1)
+    )
+
+
 def _write_angle_files(
-    save_dir, output_channels, angles, solution, qe=0.8, with_errors=True
+    save_dir,
+    output_channels,
+    angles,
+    solution,
+    qe=0.8,
+    with_errors=True,
+    with_measured=False,
 ):
     for channel in output_channels.values():
         channel.detector.dark_current_rate_e_pix_sec = (
             np.array(DC_RATES) * u.electron / (u.pix * u.s)
         )
+    n_dc = len(DC_RATES)
+    dark = np.stack([np.full((N_READ, N_BINS), _dark_value(i)) for i in range(n_dc)])
     for angle in angles:
         extracted = {
             name: {
                 "star": _per_dc(_star_value, angle, i_ch) * u.adu,
-                "instrum_systematics": np.full((len(DC_RATES), N_READ, N_BINS), 0.5)
-                * u.adu,
+                "instrum_systematics": np.full((n_dc, N_READ, N_BINS), 0.5) * u.adu,
+                "dark_current": dark * u.adu,
             }
             for i_ch, name in enumerate(CHANNELS)
         }
         errors = {
             name: {
                 "error": _per_dc(_error_value, angle, i_ch) * u.adu,
-                "vark": np.ones((len(DC_RATES), N_READ, N_BINS)) * u.adu**2,
+                "error_analytic": 2.0 * _per_dc(_error_value, angle, i_ch) * u.adu,
+                "vark": np.ones((n_dc, N_READ, N_BINS)) * u.adu**2,
             }
             for i_ch, name in enumerate(CHANNELS)
         }
+        measured = None
+        if with_measured:
+            measured = {
+                name: {
+                    "per_column": {"adu": _per_dc(_measured_value, angle, i_ch) * u.adu},
+                    "binned": {"adu": np.ones((n_dc, N_READ, 2)) * u.adu},
+                }
+                for i_ch, name in enumerate(CHANNELS)
+            }
         record_info_at_angle_and_qe(
             angle_deg=angle,
             qe=qe,
@@ -76,6 +109,8 @@ def _write_angle_files(
             extracted_errors_adu=errors if with_errors else None,
             extraction_method="sharp_birchall" if with_errors else "box_sum",
             wavel_solution=solution,
+            extracted_spectra_adu=measured,
+            detector_effect_names=["dark_current", "shot_noise"],
         )
 
 
@@ -131,10 +166,16 @@ def test_assembles_one_cube_per_dc_with_readouts_ordered_by_angle(
                             hdul["ERROR"].data[:, col, i_ch], expected_error
                         )
 
+            # the dark charge is a component like the others (no flat pedestal)
             dark = hdul["DARK_CURRENT"].data
-            pedestal = dc * npix * T_FRAME / GAIN
-            assert np.allclose(dark, pedestal[:, None, None])
-            assert np.allclose(total, star + hdul["INSTRUM_SYSTEMATICS"].data + dark)
+            assert np.allclose(dark, _dark_value(i_dc))
+            expected = star + hdul["INSTRUM_SYSTEMATICS"].data + dark
+            assert np.allclose(hdul["EXPECTED"].data, expected)
+            # no measured spectrum in these files: PRIMARY falls back to EXPECTED
+            assert hdul[0].header["MEASURED"] is False
+            assert np.allclose(total, expected)
+            assert np.allclose(hdul["ERROR_ANALYTIC"].data, 2.0 * hdul["ERROR"].data)
+            assert hdul[0].header["DETEFFS"] == "dark_current, shot_noise"
 
             readouts = hdul["READOUTS"].data
             assert np.allclose(readouts["angle_deg"], np.repeat(sorted_angles, N_READ))
@@ -176,7 +217,40 @@ def test_no_error_hdu_without_errors(
             "STAR",
             "INSTRUM_SYSTEMATICS",
             "DARK_CURRENT",
+            "EXPECTED",
         }
+
+
+def test_primary_is_the_measured_spectrum(
+    tmp_path, make_output_channels, make_column_solution
+):
+    save_dir = str(tmp_path) + "/"
+    output_channels = make_output_channels(n_bins=N_BINS, gain=GAIN)
+    _write_angle_files(
+        save_dir,
+        output_channels,
+        [0.0, 120.0],
+        make_column_solution(N_BINS),
+        with_measured=True,
+    )
+    written = assemble_extracted_spectra_cubes(
+        read_dir=save_dir, qe=0.8, save_dir=save_dir
+    )
+    for i_dc, file_name in enumerate(written):
+        with fits.open(file_name) as hdul:
+            assert hdul[0].header["MEASURED"] is True
+            for i_angle, angle in enumerate([0.0, 120.0]):
+                for r in range(N_READ):
+                    col = i_angle * N_READ + r
+                    for i_ch in range(len(CHANNELS)):
+                        expected = [
+                            _measured_value(angle, r, i_ch, b, i_dc)
+                            for b in range(N_BINS)
+                        ]
+                        assert np.allclose(hdul[0].data[:, col, i_ch], expected)
+            # measured - expected: the "noise"
+            residual = hdul[0].data - hdul["EXPECTED"].data
+            assert np.allclose(residual, 0.01 * (np.arange(N_BINS) + 1)[:, None, None])
 
 
 def test_no_angle_files_writes_nothing(tmp_path):

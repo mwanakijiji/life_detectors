@@ -14,6 +14,7 @@ from ...utils.types import ConfigLike
 from ...utils.helpers.keys import (
     canonical_angle_deg,
     canonical_qe,
+    format_effect_maps_name,
     format_true_readout_name,
 )
 from ...viz.extraction import (
@@ -28,8 +29,9 @@ from .aperture import (
     InstrumentBackground,
     _enabled_background_names,
 )
-from .channels import OutputChannel
+from .channels import FITS_CHANNEL_NAMES, OutputChannel
 from .readouts import write_extraction_profile_fits
+from .transmission import OUTPUT_SCREEN_NAMES, TransmissionScreens
 from .effects import DetectorEffect, _config_get, build_detector_effects
 from .wavel_solution import (
     WavelSolution,
@@ -81,6 +83,8 @@ class InstrumentDepTerms:
         self.readouts_file_name: str | None = None
         # {channel name: true readout FITS} of this angle (write_true_readouts)
         self.true_readout_file_names: Dict[str, str] = {}
+        # {FITS channel name: effect-map FITS} of this angle (write_true_readouts)
+        self.effect_map_file_names: Dict[str, str] = {}
         self.extraction_method: str | None = None
         # per-component (per-source) spectra: {channel: {component: (n_dc,
         # n_readouts, n_cols) ADU}} (diagnostic)
@@ -98,7 +102,9 @@ class InstrumentDepTerms:
         # read on the first extraction, then reused at every angle
         self.wavel_solution: WavelSolution | None = None
 
-        # Optional detector systematics, applied in order to each readout's 2D frames
+        # Detector effects (dark current, noise and the optional systematics), each
+        # switched on in [detector_systematics], applied in signal-chain order to each
+        # readout's 2D frames
         self.detector_effects: List[DetectorEffect] = build_detector_effects(config)
 
         # Instrument optical backgrounds (post-aperture → detector)
@@ -113,15 +119,15 @@ class InstrumentDepTerms:
             self.instrument_backgrounds.append(bg)
             self.background_source_names.append(bg.name)
 
-        # initialize output channels
+        # initialize output channels: one per output transmission screen, with the
+        # same name, so each channel gets the light of its own screen
+        if set(OUTPUT_SCREEN_NAMES) != set(FITS_CHANNEL_NAMES):
+            raise ValueError(
+                f"Output screens {OUTPUT_SCREEN_NAMES} and output channels "
+                f"{tuple(FITS_CHANNEL_NAMES)} differ"
+            )
         self.output_channels: Dict[str, OutputChannel] = {
-            name: OutputChannel(name=name)
-            for name in [
-                "output_1_bright",
-                "output_2_bright",
-                "output_3_dark",
-                "output_4_dark",
-            ]
+            name: OutputChannel(name=name) for name in OUTPUT_SCREEN_NAMES
         }
 
         # for each output channel, set the detection wavelength bins (same for all
@@ -158,8 +164,9 @@ class InstrumentDepTerms:
         normalize: bool = True,
         plot: bool = False,
         angle_deg: float = 0,
-    ) -> np.ndarray:
-        """Transmission screens for each output, shape (6, n_pix, n_pix); see
+    ) -> TransmissionScreens:
+        """Transmission screens for this angle, each named by its output (plus the
+        "yy" / "xx" sky coordinates); see
         transmission.generate_instrument_transmission.
         """
         return transmission.generate_instrument_transmission(
@@ -175,10 +182,10 @@ class InstrumentDepTerms:
         self,
         fyi_angle: float,
         source_dict_pre_screen: dict,
-        transmission_screens: np.ndarray,
+        transmission_screens: TransmissionScreens,
         plot: bool = False,
         keep_sky_cubes: bool = True,
-    ) -> np.ndarray:
+    ) -> TransmissionScreens:
         """Apply the transmission screens to the sky scene (updates sources_astroph
         in place); see transmission.pass_through_transmission_screens (with
         keep_sky_cubes=False the post-screen cubes are stored sky-summed, shape
@@ -228,8 +235,21 @@ class InstrumentDepTerms:
             plot=plot,
         )
 
+    def noise_model(self) -> dict:
+        """The noise the enabled effects draw, for the analytic error of the
+        extraction: {"shot_noise": bool, "read_noise_e": float}."""
+        read_noise_e = 0.0
+        for effect in self.detector_effects:
+            if effect.name == "read_noise":
+                read_noise_e = float(effect.read_noise_e)
+        return {
+            "shot_noise": any(e.name == "shot_noise" for e in self.detector_effects),
+            "read_noise_e": read_noise_e,
+        }
+
     def expose_plus_detector_effects(self, angle_index: int = 0) -> None:
-        """Stage: expose each readout and apply the enabled detector effects
+        """Stage: expose each readout and apply the enabled detector effects (dark
+        current, noise, systematics), once per [detector] dark-current value
         (angle_index sets the frames' time stamps and the effects' random streams)."""
         effects.expose_plus_detector_effects(
             self.output_channels,
@@ -265,27 +285,39 @@ class InstrumentDepTerms:
         plot: bool = False,
     ) -> Dict[str, str]:
         """
-        Stage: write each channel's true readout (all ADU contributions summed; no
-        noise or dark current yet) to its own cutout FITS in intermediate/,
+        Stage: write each channel's true readout (the recorded frames: every source,
+        the systematics and the dark charge, with the noise draws; one slice per
+        dark-current value) to its own cutout FITS in intermediate/,
         true_readout_angle_<angle>_qe_<qe>_<CHANNEL>.fits; the extraction then also
-        extracts these. With plot=True, also writes the FYI plot
+        extracts these. Alongside, writes each channel's effect-map cube,
+        true_readout_effects_angle_<angle>_qe_<qe>_<CHANNEL>.fits (slice 0 the true
+        readout, then each detector effect's 2D map; see readouts.write_effect_maps). With plot=True, also writes the FYI plot
         fyi_plots/<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png.
 
         Returns {channel name: path}.
         """
         save_dir = output_dir(self.config, INTERMEDIATE)
+        self.effect_map_file_names = {}
+
+        def effects_file_name(fits_channel: str) -> str:
+            path = save_dir + format_effect_maps_name(angle_deg, qe, fits_channel)
+            self.effect_map_file_names[fits_channel] = path
+            return path
+
         self.true_readout_file_names = readouts.write_true_readouts(
             self.output_channels,
             lambda fits_channel: save_dir
             + format_true_readout_name(angle_deg, qe, fits_channel),
             t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
             header_cards=header_cards,
+            effects_file_name_for_channel=effects_file_name,
         )
         if plot:  # pragma: no cover
             images, origins = {}, {}
             for name, file_name in self.true_readout_file_names.items():
                 with fits.open(file_name) as hdul:
-                    images[name] = np.asarray(hdul[0].data[0], dtype=float)
+                    # first dark-current value, first readout
+                    images[name] = np.asarray(hdul[0].data[0, 0], dtype=float)
                     origins[name] = (int(hdul[0].header["Y0"]), int(hdul[0].header["X0"]))
             plot_true_readouts(
                 images,
@@ -371,11 +403,20 @@ class InstrumentDepTerms:
             adu = u.Quantity(channel.extracted_readout_adu, u.adu)
             error = channel.extracted_error_adu
             error_value = None if error is None else u.Quantity(error, u.adu).value
+            error_an = getattr(channel, "extracted_error_analytic_adu", None)
+            error_an_value = (
+                None if error_an is None else u.Quantity(error_an, u.adu).value
+            )
             bin_lo = solution.wavel_lo.to_value(u.um)
             bin_hi = solution.wavel_hi.to_value(u.um)
             binned, binned_error, coverage = rebin_columns_to_wavel_bins(
                 adu.value, col_lo, col_hi, bin_lo, bin_hi, error=error_value
             )
+            binned_error_an = None
+            if error_an_value is not None:
+                _, binned_error_an, _ = rebin_columns_to_wavel_bins(
+                    adu.value, col_lo, col_hi, bin_lo, bin_hi, error=error_an_value
+                )
             entry = {
                 "per_column": {
                     "x_col_pix": x_cen * u.pix,
@@ -384,6 +425,9 @@ class InstrumentDepTerms:
                     "wavel_hi": col_hi * u.um,
                     "adu": adu,
                     "error_adu": None if error is None else u.Quantity(error, u.adu),
+                    "error_analytic_adu": (
+                        None if error_an is None else u.Quantity(error_an, u.adu)
+                    ),
                 },
                 "binned": {
                     "wavel": solution.wavel_cen,
@@ -392,6 +436,9 @@ class InstrumentDepTerms:
                     "width": solution.width,
                     "adu": binned * u.adu,
                     "error_adu": None if binned_error is None else binned_error * u.adu,
+                    "error_analytic_adu": (
+                        None if binned_error_an is None else binned_error_an * u.adu
+                    ),
                     "coverage": coverage,
                 },
             }
@@ -406,20 +453,24 @@ class InstrumentDepTerms:
 
         Sets:
             self.subsidiary_spectra_adu  {channel: {component: (n_dc, n_readouts,
-                n_cols) ADU}}: each source extracted from its own noiseless frame
+                n_cols) ADU}}: each component (sources, systematics, dark current)
+                extracted from its own noiseless frame
             self.extracted_spectra_wavel  the subsidiary spectra on the wavelength
                 solution (see wavel_solution.apply_wavel_solution)
             self.extracted_spectra_adu  {channel: {
                 "per_column": {"x_col_pix" (n_cols,) pix, "wavel", "wavel_lo",
                     "wavel_hi" (n_cols,) um at each column's centre / x edges,
                     "adu" (n_dc, n_readouts, n_cols) ADU per column,
-                    "error_adu" same shape, or None (box sum)},
+                    "error_adu" same shape (the extraction's 1-sigma),
+                    "error_analytic_adu" same shape (analytic 1-sigma, a check)},
                 "binned": {"wavel" (bin centres), "wavel_lo", "wavel_hi", "width"
                     (n_bins,) um, "adu" (n_dc, n_readouts, n_bins) ADU per bin,
-                    "error_adu" same shape or None, "coverage" (n_bins,) fraction of
+                    "error_adu", "error_analytic_adu" same shape, "coverage" (n_bins,)
+                    fraction of
                     each bin covered by columns},
                 }}: the one physical spectrum of each channel, extracted from its
-                true readout (write_true_readouts must have run); the binned form
+                true readout (the recorded, noisy frames; write_true_readouts must
+                have run); the binned form
                 is the per-column one rebinned into the wavelength solution's bins
                 (rebin_columns_to_wavel_bins: flux-conserving, each column's ADU
                 spread uniformly over its wavelength span). Also stored on each
@@ -435,9 +486,7 @@ class InstrumentDepTerms:
             _config_get(self.config, "extraction", "method", "sharp_birchall")
         ).strip()
         ref_detector = next(iter(self.output_channels.values())).detector
-        dc_rates = ref_detector.dark_current_rate_e_pix_sec.to_value(
-            u.electron / (u.pix * u.second)
-        )
+        dc_rates = effects.dc_rates_for_detector(ref_detector)
         # extraction profile (extended Gaussian across the trace)
         profile_center_y = _config_get(
             self.config, "extraction", "profile_center_y_pix"
@@ -466,14 +515,15 @@ class InstrumentDepTerms:
             profile_sigma_y=float(profile_sigma_y),
             box_half_height=box_half_height,
             method=method,
-            t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
             dc_rates=dc_rates,
             true_readout_files=self.true_readout_file_names or None,
+            noise_model=self.noise_model(),
         )
         self.extraction_method = method
         self.extracted_errors_adu = {
             name: {
                 "error": ch.extracted_error_adu,
+                "error_analytic": ch.extracted_error_analytic_adu,
                 "vark": ch.extracted_vark_adu2,
             }
             for name, ch in self.output_channels.items()

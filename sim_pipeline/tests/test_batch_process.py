@@ -819,23 +819,23 @@ class TestRunSingleCalculation:
         )
 
     @patch("batch_process.calculate_s2n_post_rotation")
-    def test_s2n_disabled_even_when_enabled_in_config(
-        self, mock_s2n, run_calc_config_path, caplog
-    ):
+    def test_s2n_runs_when_enabled_in_config(self, mock_s2n, run_calc_config_path):
         config_path, _ = run_calc_config_path
 
-        with caplog.at_level("WARNING"):
-            result = run_single_calculation(
-                config_path=config_path,
-                base_filename="planet_00001",
-                sources_to_include=["star", "exoplanet_model_10pc"],
-                qe=0.7,
-                plot=False,
-            )
+        result = run_single_calculation(
+            config_path=config_path,
+            base_filename="planet_00001",
+            sources_to_include=["star", "exoplanet_model_10pc"],
+            qe=0.7,
+            plot=False,
+        )
 
         assert result is True
-        mock_s2n.assert_not_called()
-        assert "S/N is disabled while chopping is removed" in caplog.text
+        mock_s2n.assert_called_once()
+        (read_dir, _config), kwargs = mock_s2n.call_args
+        # reads the angle files in intermediate/, writes the cube to products_snr/
+        assert read_dir.endswith("intermediate/")
+        assert kwargs["save_cube_path_stem"].endswith("products_snr/")
 
     @patch("batch_process.calculate_s2n_post_rotation")
     def test_skips_s2n_when_disabled(self, mock_s2n, tmp_path):
@@ -875,7 +875,8 @@ class TestRunSingleCalculation:
         )
 
         mock_create_sample_data.assert_not_called()
-        mock_s2n.assert_not_called()
+        # an S/N-only run (calculate_s2n_post_rotation = True) reads the existing tree
+        mock_s2n.assert_called_once()
 
     @patch("batch_process.record_info_at_angle_and_qe")
     @patch("batch_process.InstrumentDepTerms")

@@ -16,9 +16,13 @@ from modules.core.instrumental.effect_testbench import (
 from modules.core.instrumental.effects import (
     EFFECT_REGISTRY,
     AdditiveEffect,
+    DarkCurrentEffect,
     DetectorFrames,
     MultiplicativeEffect,
+    ReadNoiseEffect,
+    ShotNoiseEffect,
     build_detector_effects,
+    effect_order_table,
     expose_plus_detector_effects,
     register_effect,
 )
@@ -44,6 +48,8 @@ class _AddMap(AdditiveEffect):
 
 
 class _AddScalar(AdditiveEffect):
+    order = 85
+
     def additive_e(self, frames, readout_index):
         return 5.0
 
@@ -160,9 +166,19 @@ class TestRegistry:
 
             assert EFFECT_REGISTRY["_test_effect"] is _Third
             effects = build_detector_effects(
-                {"detector_systematics": {"enabled": "_test_effect", "seed": "1"}}
+                {"detector_systematics": {"_test_effect": "True", "seed": "1"}}
             )
             assert isinstance(effects[0], _Third)
+
+            # an effect without an order cannot be switched on
+            @register_effect("_test_effect", override=True)
+            class _NoOrder(_AddScalar):
+                order = None
+
+            with pytest.raises(ValueError, match="no 'order'"):
+                build_detector_effects(
+                    {"detector_systematics": {"_test_effect": "True", "seed": "1"}}
+                )
         finally:
             EFFECT_REGISTRY.pop("_test_effect", None)
 
@@ -170,8 +186,17 @@ class TestRegistry:
         for name in (
             "persistence", "gain_variability", "one_over_f", "transfer_function",
             "aging_pixels", "cosmic_rays", "hot_pixels", "read_pattern", "bias",
+            "dark_current", "shot_noise", "read_noise",
         ):
             assert EFFECT_REGISTRY[name].name == name
+
+    def test_signal_chain_order(self):
+        names = [name for _, name in effect_order_table()]
+        assert names == [
+            "aging_pixels", "dark_current", "hot_pixels", "persistence", "shot_noise",
+            "cosmic_rays", "transfer_function", "gain_variability", "bias",
+            "read_pattern", "one_over_f", "read_noise",
+        ]
 
     @pytest.mark.parametrize(
         "name", ["persistence", "gain_variability", "one_over_f", "aging_pixels"]
@@ -218,7 +243,8 @@ class TestStage:
             {channel.name: channel}, [], t_frame=10.0 * u.s, n_readouts=3,
             angle_index=2,
         )
-        frames = channel.readout_frames
+        assert len(channel.readout_frames) == 1  # one dark-current value
+        frames = channel.readout_frames[0]
         assert [f.readout_index for f in frames] == [0, 1, 2]
         assert all(f.angle_index == 2 and f.t_frame_s == 10.0 for f in frames)
         assert [f.time_s for f in frames] == [60.0, 70.0, 80.0]
@@ -279,7 +305,7 @@ class TestTestbench:
         assert len(loaded) == 2
         assert loaded[1].time_s == 10.0 and loaded[1].readout_index == 1
         assert loaded[0].channel_name == "output_3_dark"
-        original = channel.readout_frames[0]
+        original = channel.readout_frames[0][0]
         # the cutout + buffer covers the trace; outside it the full frame is zero
         y0, y1, x0, x1 = det.footprint_bbox(det.footprint_buffer_yx)
         assert np.allclose(
@@ -293,3 +319,131 @@ class TestTestbench:
 class _AddMap16(AdditiveEffect):
     def additive_e(self, frames, readout_index):
         return np.ones(frames.systematics_e.shape)
+
+
+class TestFrameModel:
+    def test_dark_defaults_to_zeros_and_is_in_total(self):
+        frames = _frames()
+        assert np.array_equal(frames.dark_e, np.zeros((3, 4)))
+        frames.dark_e = frames.dark_e + 4.0
+        assert np.allclose(frames.total_e, 2.0 + 0.5 + 1.0 + 4.0)
+        # nothing realized yet: the recorded frame is the expectation
+        assert frames.measured_e is None
+        assert np.array_equal(frames.recorded_e, frames.total_e)
+
+    def test_realize_copies_expectation_once(self):
+        frames = _frames()
+        measured = frames.realize()
+        assert measured is not frames.total_e and np.allclose(measured, 3.5)
+        measured += 1.0
+        assert frames.realize() is measured  # not restarted
+
+    def test_effects_after_realization_update_measured_too(self):
+        frames = _frames()
+        frames.realize()
+        frames.measured_e = frames.measured_e + 10.0  # a "noise draw"
+        _AddScalar(SEEDED).apply(frames, 0)
+        assert np.allclose(frames.systematics_e, 6.0)
+        assert np.allclose(frames.measured_e, 3.5 + 10.0 + 5.0)
+        _ScaleMap(SEEDED).apply(frames, 0)
+        factor = np.linspace(0.5, 1.5, 12).reshape(3, 4)
+        assert np.allclose(frames.measured_e, (3.5 + 15.0) * factor)
+        assert np.allclose(frames.dark_e, 0.0)
+
+
+def _big_frames(level_e=400.0, shape=(200, 200), dc_index=0, t_frame_s=10.0, dc=0.0):
+    return DetectorFrames(
+        source_e={"star": np.full(shape, level_e)},
+        systematics_e=np.zeros(shape),
+        channel_name="output_3_dark",
+        t_frame_s=t_frame_s,
+        dc_index=dc_index,
+        dc_rate_e_pix_s=dc,
+    )
+
+
+class TestNoiseEffects:
+    def test_dark_current_adds_expected_dark_charge(self):
+        frames = _big_frames(dc=0.3, t_frame_s=10.0)
+        DarkCurrentEffect(SEEDED).apply(frames, 0)
+        assert np.allclose(frames.dark_e, 3.0)
+        assert np.allclose(frames.source_e["star"], 400.0)  # sources untouched
+        assert frames.measured_e is None  # no draw: dark noise comes from shot noise
+
+    def test_shot_noise_is_poisson_of_all_expected_charge(self):
+        frames = _big_frames(level_e=400.0, dc=10.0, t_frame_s=10.0)
+        DarkCurrentEffect(SEEDED).apply(frames, 0)  # + 100 e- of dark charge
+        effect = ShotNoiseEffect(SEEDED)
+        effect.begin_angle(0)
+        effect.apply(frames, 0)
+        measured = frames.measured_e
+        assert measured.dtype == float
+        assert np.all(measured == np.round(measured))  # whole electrons
+        # mean and variance of a Poisson draw of 500 e-
+        assert measured.mean() == pytest.approx(500.0, rel=0.01)
+        assert measured.var() == pytest.approx(500.0, rel=0.05)
+        # the expectations are left alone
+        assert np.allclose(frames.total_e, 500.0)
+
+    def test_read_noise_is_zero_mean_gaussian_with_configured_sigma(self):
+        config = {"detector": {"read_noise": "6.0"}, **SEEDED}
+        frames = _big_frames(level_e=50.0)
+        effect = ReadNoiseEffect(config)
+        assert effect.read_noise_e == 6.0
+        effect.begin_angle(0)
+        effect.apply(frames, 0)
+        residual = frames.measured_e - frames.total_e
+        assert residual.mean() == pytest.approx(0.0, abs=0.1)
+        assert residual.std() == pytest.approx(6.0, rel=0.02)
+
+    def test_zero_read_noise_draws_nothing(self):
+        frames = _big_frames()
+        ReadNoiseEffect({"detector": {"read_noise": "0"}, **SEEDED}).apply(frames, 0)
+        assert np.array_equal(frames.measured_e, frames.total_e)
+
+    def test_each_dark_current_value_gets_its_own_draws(self):
+        effect = ShotNoiseEffect(SEEDED)
+        effect.begin_angle(0)
+        draws = []
+        for dc_index in (0, 1):
+            frames = _big_frames(dc_index=dc_index)
+            effect.apply(frames, 0)
+            draws.append(frames.measured_e)
+        assert not np.array_equal(draws[0], draws[1])
+        # reproducible with the seed
+        again = ShotNoiseEffect(SEEDED)
+        again.begin_angle(0)
+        frames = _big_frames(dc_index=1)
+        again.apply(frames, 0)
+        assert np.array_equal(frames.measured_e, draws[1])
+
+    def test_noise_effects_pass_the_io_check(self):
+        frames = synthetic_frames(n_readouts=3, shape=(16, 32))
+        config = {"detector": {"read_noise": "5"}, **SEEDED}
+        for effect in (
+            DarkCurrentEffect(config), ShotNoiseEffect(config), ReadNoiseEffect(config)
+        ):
+            assert all(check_effect_io(effect, frames, "any").values())
+
+    def test_stage_runs_chain_once_per_dark_current_value(self, channel_with_signal):
+        channel, _ = channel_with_signal
+        config = {
+            "detector": {"read_noise": "3"},
+            "detector_systematics": {
+                "seed": "7", "dark_current": "True", "shot_noise": "True",
+                "read_noise": "True",
+            },
+        }
+        effects = build_detector_effects(config)
+        expose_plus_detector_effects(
+            {channel.name: channel}, effects, t_frame=10.0 * u.s, n_readouts=2,
+            dc_rates=[0.0, 2.0],
+        )
+        assert len(channel.readout_frames) == 2
+        no_dark, dark = channel.readout_frames[0][0], channel.readout_frames[1][0]
+        assert np.allclose(no_dark.dark_e, 0.0) and np.allclose(dark.dark_e, 20.0)
+        for frames in (no_dark, dark):
+            assert frames.measured_e is not None
+            assert not np.array_equal(frames.measured_e, frames.total_e)
+        # more dark charge, more recorded charge on average
+        assert dark.measured_e.mean() > no_dark.measured_e.mean() + 10.0

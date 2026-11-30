@@ -18,7 +18,7 @@ import numpy as np
 from astropy.io import fits
 
 from .channels import FITS_CHANNEL_NAMES
-from .detector import SYSTEMATICS_KEY
+from .detector import DARK_CURRENT_KEY, SYSTEMATICS_KEY
 from .effects import DetectorEffect, DetectorFrames
 
 logger = logging.getLogger(__name__)
@@ -34,24 +34,31 @@ def frames_from_perfect_readout(
     channel: str = "CH3DK",
     angle_index: int = 0,
     full_frame: bool = True,
+    dc_index: int = 0,
 ) -> List[DetectorFrames]:
     """
     Rebuild one channel's per-readout DetectorFrames from a
     ``perfect_astro_sig_readout_*`` FITS file (written by write_detector_readouts).
 
-    The (n_comp, n_read, ny, nx) ADU cube is converted to e- with the GAIN card; the
-    instrum_systematics component becomes ``systematics_e`` and the rest
-    ``source_e``. With full_frame=True the cutout is put back at Y0/X0 on a
-    FULLNY x FULLNX frame of zeros, so effects using full-detector maps work.
-    ``wavel_um`` is not stored in the file and is left None.
+    The (n_dc, n_comp, n_read, ny, nx) ADU cube's dark-current slice dc_index is
+    converted to e- with the GAIN card; the instrum_systematics component becomes
+    ``systematics_e``, dark_current ``dark_e`` and the rest ``source_e``. With
+    full_frame=True the cutout is put back at Y0/X0 on a FULLNY x FULLNX frame of
+    zeros, so effects using full-detector maps work. ``wavel_um`` is not stored in
+    the file and is left None.
 
-    Note: the file holds the frames *after* any effects enabled in that run.
+    Note: the file holds the noiseless per-component frames *after* the
+    expectation-changing effects of that run (e.g. dark_current, hot_pixels); the
+    noise draws are not in it.
     """
     with fits.open(fits_path) as hdul:
         hdu = hdul[channel]
         header = hdu.header
         cube_adu = np.asarray(hdu.data, dtype=float)
         t_frame_s = float(hdul[0].header.get("TFRAME", 0.0))
+    if cube_adu.ndim == 5:
+        cube_adu = cube_adu[dc_index]
+    dc_rate = float(header.get(f"DC{dc_index}", 0.0))
     gain = float(header.get("GAIN", 1.0))
     components = [header[f"COMP{i}"] for i in range(int(header["NCOMP"]))]
     cube_e = cube_adu * gain
@@ -71,22 +78,26 @@ def frames_from_perfect_readout(
         source_e = {
             comp: cube_e[j, i].copy()
             for j, comp in enumerate(components)
-            if comp != SYSTEMATICS_KEY
+            if comp not in (SYSTEMATICS_KEY, DARK_CURRENT_KEY)
         }
-        systematics_e = (
-            cube_e[components.index(SYSTEMATICS_KEY), i].copy()
-            if SYSTEMATICS_KEY in components
-            else np.zeros(cube_e.shape[-2:])
-        )
+
+        def component(name):
+            if name in components:
+                return cube_e[components.index(name), i].copy()
+            return np.zeros(cube_e.shape[-2:])
+
         frames_list.append(
             DetectorFrames(
                 source_e=source_e,
-                systematics_e=systematics_e,
+                systematics_e=component(SYSTEMATICS_KEY),
+                dark_e=component(DARK_CURRENT_KEY),
                 channel_name=channel_name,
                 t_frame_s=t_frame_s,
                 time_s=(angle_index * n_readouts + i) * t_frame_s,
                 angle_index=angle_index,
                 readout_index=i,
+                dc_index=dc_index,
+                dc_rate_e_pix_s=dc_rate,
             )
         )
     logger.info(
@@ -210,9 +221,10 @@ def check_effect_io(
     component scaled by the same per-pixel factor) or "any".
 
     Always checks: apply returns None; the same source names, shapes and float
-    dtype come out; all values finite; re-running after begin_angle gives the same
-    result (reproducible with the seed); and, for a stateful effect, that its
-    history is kept per channel. Returns {check name: passed}.
+    dtype come out (sources, systematics_e, dark_e, and measured_e if set); all
+    values finite; re-running after begin_angle gives the same result (reproducible
+    with the seed); and, for a stateful effect, that its history is kept per
+    channel. Returns {check name: passed}.
     """
     report: dict = {}
     by_channel = _as_by_channel(frames)
@@ -229,14 +241,17 @@ def check_effect_io(
             if set(f_before.source_e) != set(f_after.source_e):
                 same_layout, detail = False, f"{channel}: source names changed"
             arrays = list(f_after.source_e.items()) + [
-                ("systematics_e", f_after.systematics_e)
+                ("systematics_e", f_after.systematics_e),
+                ("dark_e", f_after.dark_e),
             ]
+            if f_after.measured_e is not None:
+                arrays.append(("measured_e", f_after.measured_e))
             for name, arr in arrays:
                 arr = np.asarray(arr)
                 ref = (
-                    f_before.systematics_e
-                    if name == "systematics_e"
-                    else f_before.source_e[name]
+                    f_before.source_e[name]
+                    if name in f_before.source_e
+                    else f_before.systematics_e
                 )
                 if arr.shape != np.shape(ref) or not np.issubdtype(
                     arr.dtype, np.floating
@@ -290,6 +305,7 @@ def check_effect_io(
     _, again = run_effect(effect, by_channel)
     repeatable = all(
         np.array_equal(f1.total_e, f2.total_e)
+        and np.array_equal(f1.recorded_e, f2.recorded_e)
         for channel in after
         for f1, f2 in zip(after[channel], again[channel])
     )
@@ -301,7 +317,10 @@ def check_effect_io(
     )
 
     if effect.history_length != 0:
-        lengths = {ch: len(effect._history.get(ch, ())) for ch in after}
+        lengths = {
+            ch: sum(len(h) for key, h in effect._history.items() if key[0] == ch)
+            for ch in after
+        }
         expected = {
             ch: (
                 len(after[ch])
@@ -322,8 +341,12 @@ def check_effect_io(
 def _total(frames_one: DetectorFrames, component: str = "total") -> np.ndarray:
     if component == "total":
         return frames_one.total_e
+    if component == "recorded":
+        return frames_one.recorded_e
     if component == "systematics":
         return frames_one.systematics_e
+    if component == "dark":
+        return frames_one.dark_e
     return frames_one.source_e[component]
 
 

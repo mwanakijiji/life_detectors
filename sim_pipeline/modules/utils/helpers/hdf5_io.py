@@ -11,6 +11,7 @@ import astropy.units as u
 import h5py
 import numpy as np
 
+from ...core.instrumental.effects import dc_rates_for_detector
 from ...core.instrumental.wavel_solution import wavel_at_x
 from ...pipeline_registry import pipeline_stage
 from .keys import (
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 # per-channel datasets that are not signal components (leading "__")
 ERROR_TOTAL_KEY = "__error_total"
+ERROR_ANALYTIC_KEY = "__error_analytic"
 VARK_TOTAL_KEY = "__vark_total"
 # per-channel subgroup holding the same spectra in electrons (leading "__", so readers
 # that list a channel's components skip it)
@@ -36,6 +38,9 @@ ELECTRONS_KEY = "__electrons"
 EXTRACTED_KEY = "__extracted_adu"
 EXTRACTED_BINNED_KEY = "__extracted_binned_adu"
 EXTRACTED_BINNED_ERROR_KEY = "__extracted_binned_error_adu"
+EXTRACTED_BINNED_ERROR_ANALYTIC_KEY = "__extracted_binned_error_analytic_adu"
+# group attribute: the detector effects that ran (signal-chain order)
+DETECTOR_EFFECTS_ATTR = "detector_effects"
 # group-level datasets / attribute recording the wavelength solution
 X_START_KEY = "x_start_pix"
 X_END_KEY = "x_end_pix"
@@ -115,6 +120,7 @@ def _write_extracted_spectra(
     extraction_method: str,
     wavel_solution: WavelSolution | None = None,
     extracted_spectra_adu: dict | None = None,
+    detector_effect_names: list | None = None,
 ) -> None:
     """Write per-readout extracted spectra (and errors), the per-column geometry and
     the wavelength solution (incl. its bins) to an angle HDF5 file, in ADU and (in
@@ -127,9 +133,7 @@ def _write_extracted_spectra(
         )
     ref_channel = output_channels["output_3_dark"]
     det = ref_channel.detector
-    dc_rates = np.atleast_1d(
-        det.dark_current_rate_e_pix_sec.to_value(u.electron / (u.pix * u.s))
-    )
+    dc_rates = dc_rates_for_detector(det)
     x_col_pix = np.asarray(ref_channel.extracted_x_col_pix, dtype=float)
     for name in subsidiary_spectra_adu:
         other = output_channels[name].extracted_x_col_pix
@@ -148,6 +152,7 @@ def _write_extracted_spectra(
         group.attrs["gain_e_per_adu"] = float(det.gain.to_value(u.electron / u.adu))
         group.attrs["extraction_method"] = str(extraction_method)
         group.attrs[SAMPLING_ATTR] = SAMPLING_COLUMN
+        group.attrs[DETECTOR_EFFECTS_ATTR] = ", ".join(detector_effect_names or [])
         group.create_dataset("dc_rates", data=dc_rates)
         # per-column geometry (the spectra's last axis)
         for key, values, unit, description in (
@@ -158,7 +163,7 @@ def _write_extracted_spectra(
             ("upper_edge", wavel_hi, "um", "Wavelength at each column's upper x edge"),
             ("width", wavel_hi - wavel_lo, "um", "Wavelength span of each column"),
             ("npix", np.asarray(ref_channel.extracted_npix_eff, dtype=float), "pix",
-             "Effective pixels per column (dark-current pedestal)"),
+             "Effective pixels per column (equal-variance weights)"),
         ):
             dset = group.create_dataset(key, data=values)
             dset.attrs["unit"] = unit
@@ -189,18 +194,31 @@ def _write_extracted_spectra(
                 dset.attrs["unit"] = "electron"
             errors = (extracted_errors_adu or {}).get(ch_name)
             if errors is not None:
-                error_adu = np.asarray(errors["error"].to_value("adu"))
-                vark_adu2 = np.asarray(errors["vark"].to_value("adu2"))
-                dset = ch_group.create_dataset(ERROR_TOTAL_KEY, data=error_adu)
-                dset.attrs["unit"] = "adu"
-                dset = ch_group.create_dataset(VARK_TOTAL_KEY, data=vark_adu2)
-                dset.attrs["unit"] = "adu2"
-                dset = e_group.create_dataset(ERROR_TOTAL_KEY, data=error_adu * gain)
-                dset.attrs["unit"] = "electron"
-                dset = e_group.create_dataset(
-                    VARK_TOTAL_KEY, data=vark_adu2 * gain**2
-                )
-                dset.attrs["unit"] = "electron2"
+                for key, value, description in (
+                    (ERROR_TOTAL_KEY, errors.get("error"),
+                     "1-sigma the extraction reports for the measured spectrum "
+                     "(variance estimated from the recorded frame)"),
+                    (ERROR_ANALYTIC_KEY, errors.get("error_analytic"),
+                     "Analytic 1-sigma of the noise drawn (expected frame through the "
+                     "extraction weights); a check on the measured noise"),
+                ):
+                    if value is None:
+                        continue
+                    error_adu = np.asarray(u.Quantity(value, u.adu).to_value(u.adu))
+                    dset = ch_group.create_dataset(key, data=error_adu)
+                    dset.attrs["unit"] = "adu"
+                    dset.attrs["description"] = description
+                    dset = e_group.create_dataset(key, data=error_adu * gain)
+                    dset.attrs["unit"] = "electron"
+                    dset.attrs["description"] = description
+                if errors.get("vark") is not None:
+                    vark_adu2 = np.asarray(errors["vark"].to_value("adu2"))
+                    dset = ch_group.create_dataset(VARK_TOTAL_KEY, data=vark_adu2)
+                    dset.attrs["unit"] = "adu2"
+                    dset = e_group.create_dataset(
+                        VARK_TOTAL_KEY, data=vark_adu2 * gain**2
+                    )
+                    dset.attrs["unit"] = "electron2"
             extracted = (extracted_spectra_adu or {}).get(ch_name)
             if extracted is not None:
                 _write_channel_extracted(ch_group, e_group, extracted, gain)
@@ -215,15 +233,18 @@ def _write_channel_extracted(
     per_column, binned = extracted["per_column"], extracted["binned"]
     for key, spectrum, description in (
         (EXTRACTED_KEY, per_column["adu"],
-         "Extracted spectrum of the true readout, ADU per detector column "
-         "(wavelengths: center / lower_edge / upper_edge)"),
+         "Extracted spectrum of the true readout (recorded, noisy frames), ADU per "
+         "detector column (wavelengths: center / lower_edge / upper_edge)"),
         (EXTRACTED_BINNED_KEY, binned["adu"],
          "Extracted spectrum rebinned into the wavelength bins, ADU per bin "
          "(wavelengths: bin_wavel_lo / bin_wavel_cen / bin_wavel_hi); NaN where a "
          "bin is not fully covered by columns"),
-        (EXTRACTED_BINNED_ERROR_KEY, binned["error_adu"],
+        (EXTRACTED_BINNED_ERROR_KEY, binned.get("error_adu"),
          "1-sigma on the binned extracted spectrum, ADU (column correlations "
          "neglected)"),
+        (EXTRACTED_BINNED_ERROR_ANALYTIC_KEY, binned.get("error_analytic_adu"),
+         "Analytic 1-sigma of the noise drawn, binned, ADU (a check; column "
+         "correlations neglected)"),
     ):
         if spectrum is None:
             continue
@@ -249,6 +270,7 @@ def record_info_at_angle_and_qe(
     extraction_method: str = "sharp_birchall",
     wavel_solution: WavelSolution | None = None,
     extracted_spectra_adu: dict | None = None,
+    detector_effect_names: list | None = None,
 ) -> None:
     """
     Save one HDF5 file for this rotation angle and QE (any existing file is replaced)
@@ -264,7 +286,8 @@ def record_info_at_angle_and_qe(
             center                      wavelength (um) at each column's centre
             lower_edge, upper_edge      wavelength (um) at each column's x edges
             width                       upper_edge - lower_edge (um)
-            npix                        effective pixels per column (dark pedestal)
+            npix                        effective pixels per column (equal-variance
+                                        weights)
 
             wavelength solution (bins kept for resampling downstream; not used by the
             per-column extraction):
@@ -277,23 +300,28 @@ def record_info_at_angle_and_qe(
                                         (these three only if the wavelength solution
                                         gives them)
 
-            {channel}/{component}       (n_dc, n_readouts, n_cols) ADU per frame, per source
-                                        (subsidiary spectra; each source extracted
+            {channel}/{component}       (n_dc, n_readouts, n_cols) ADU per frame, per
+                                        component (subsidiary spectra; each source,
+                                        instrum_systematics and dark_current extracted
                                         from its own noiseless frame)
-            {channel}/__error_total     (n_dc, n_readouts, n_cols) 1-sigma on the total,
-            ADU
+            {channel}/__error_total     (n_dc, n_readouts, n_cols) 1-sigma the
+                                        extraction reports for the measured spectrum,
+                                        ADU
+            {channel}/__error_analytic  (n_dc, n_readouts, n_cols) analytic 1-sigma of
+                                        the noise drawn (check), ADU
             {channel}/__vark_total      (n_dc, n_readouts, n_cols) Sharp & Birchall Eqn
-            19 vark, ADU^2
-                                        (the two __ datasets only for Sharp & Birchall)
+                                        19 vark, ADU^2 (Sharp & Birchall only)
             {channel}/__extracted_adu   (n_dc, n_readouts, n_cols) the channel's one
                                         physical spectrum (extracted from the true
-                                        readout), ADU per column
+                                        readout: recorded, noisy), ADU per column
             {channel}/__extracted_binned_adu
                                         (n_dc, n_readouts, n_bins) the same, rebinned
                                         (flux-conserving) into the bins bin_wavel_*,
                                         ADU per bin; NaN for bins not fully covered
-            {channel}/__extracted_binned_error_adu
-                                        (n_dc, n_readouts, n_bins) its 1-sigma (S&B)
+            {channel}/__extracted_binned_error_adu,
+            {channel}/__extracted_binned_error_analytic_adu
+                                        (n_dc, n_readouts, n_bins) its 1-sigma, and the
+                                        analytic 1-sigma (check)
                                         (the __extracted* datasets only if
                                         extracted_spectra_adu is given)
             {channel}/__electrons/{component}
@@ -303,7 +331,8 @@ def record_info_at_angle_and_qe(
                                         the same, in e- and e-^2
             {channel}/__electrons attrs: gain_e_per_adu
             attrs: angle_deg, qe, t_frame_s, gain_e_per_adu, n_readouts,
-                extraction_method, sampling ("detector_column"),
+                extraction_method, sampling ("detector_column"), detector_effects
+                (the effects that ran, in signal-chain order),
                 wavel_solution_file (path of the wavelength-
                 solution FITS used, "channel bin edges" if none was found, or
                 "(none given)")
@@ -325,6 +354,7 @@ def record_info_at_angle_and_qe(
         extraction_method=extraction_method,
         wavel_solution=wavel_solution,
         extracted_spectra_adu=extracted_spectra_adu,
+        detector_effect_names=detector_effect_names,
     )
     logger.info(
         "Recorded angle %s: extracted spectra in %s:%s",

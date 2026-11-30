@@ -105,13 +105,15 @@ def main() -> None:
     #           products_counts_vs_time/      extracted_cube_qe_{qe}_dc_{dc}.fits and
     #                                         counts_vs_<x>_qe_{qe}_dc_{dc}_*.fits
 #                                         (always) and .png (if plotting)
-    #           products_snr/                 S/N cubes and plots (S/N is disabled
-    #                                         for now, while chopping is removed)
+    #           products_snr/                 S/N cubes and plots
     #
-    # S/N cube contents, once re-enabled (qe_{qe:04.2f}_s2n_cube.hdf5, plus a .pkl):
-    #   - snr:               shape (n_bins, n_dc, n_qe)      -- S/N for each wavelength
-    # bin
-    #   - snr_tot:           shape (n_dc, n_qe)              -- Total S/N
+    # S/N cube contents (qe_{qe:04.2f}_s2n_cube.hdf5, plus a .pkl):
+    #   - snr:               shape (n_bins, n_dc, n_qe)      -- empirical S/N for each
+    #                                                           wavelength (stub: NaN
+    #                                                           for now)
+    #   - snr_tot:           shape (n_dc, n_qe)              -- Total empirical S/N
+    #   - snr_analytic, snr_tot_analytic                     -- analytic check (same
+    #                                                           shapes as snr, snr_tot)
     #   - wavelength:        shape (n_bins,)                  -- Wavelength bin centres
     #   - wavel_bin_width:   shape (n_bins,)                  -- Wavelength bin widths
     #   - wavel_bin_edges:   shape (n_bins+1,)                -- Wavelength bin edges

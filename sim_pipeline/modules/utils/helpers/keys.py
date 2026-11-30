@@ -81,6 +81,15 @@ def format_true_readout_name(angle_deg: float, qe: float, fits_channel: str) -> 
     )
 
 
+def format_effect_maps_name(angle_deg: float, qe: float, fits_channel: str) -> str:
+    """Return ``true_readout_effects_angle_{angle}_qe_{qe}_{channel}.fits``: one
+    channel's true readout and each detector effect's 2D map, as slices of a cube."""
+    return (
+        f"true_readout_effects_angle_{canonical_angle_deg(angle_deg):06.2f}"
+        f"_qe_{canonical_qe(qe):04.2f}_{fits_channel}.fits"
+    )
+
+
 def format_extracted_cube_name(qe: float, dc_rate: float) -> str:
     """Return ``extracted_cube_qe_{qe}_dc_{dc}.fits`` for one (QE, DC) permutation."""
     return (

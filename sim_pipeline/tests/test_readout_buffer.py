@@ -101,11 +101,12 @@ class TestBufferedReadoutCutout:
         with fits.open(file_name) as hdul:
             hdu = hdul["CH3DK"]
             # trace bbox (100:103, 300:307) plus 4 pixels on every side
-            assert hdu.data.shape == (2, 2, 3 + 8, 7 + 8)
+            # (n_dc, n_comp = star + systematics + dark, n_read, y, x)
+            assert hdu.data.shape == (1, 3, 2, 3 + 8, 7 + 8)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (96, 296)
             assert (hdu.header["BUFFY"], hdu.header["BUFFX"]) == (4, 4)
-            full = channel.readout_frames[0].source_e["star"] / 2.0
-            star = hdu.data[0, 0]
+            full = channel.readout_frames[0][0].source_e["star"] / 2.0
+            star = hdu.data[0, 0, 0]
             np.testing.assert_allclose(star, full[96:107, 296:311])
             # the margin is unilluminated (zero ADU); all flux is kept
             assert np.all(star[:4] == 0.0) and np.all(star[-4:] == 0.0)
@@ -118,7 +119,7 @@ class TestBufferedReadoutCutout:
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
         with fits.open(file_name) as hdul:
             header = hdul["CH3DK"].header
-            assert hdul["CH3DK"].data.shape == (2, 2, 3, 7)
+            assert hdul["CH3DK"].data.shape == (1, 3, 2, 3, 7)
             assert (header["BUFFY"], header["BUFFX"]) == (0, 0)
 
     def test_full_frame_ignores_buffer(self, tmp_path):
@@ -127,7 +128,7 @@ class TestBufferedReadoutCutout:
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s, cutout=False)
         with fits.open(file_name) as hdul:
             header = hdul["CH3DK"].header
-            assert hdul["CH3DK"].data.shape == (2, 2, 400, 400)
+            assert hdul["CH3DK"].data.shape == (1, 3, 2, 400, 400)
             assert (header["Y0"], header["X0"]) == (0, 0)
 
     @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
@@ -143,8 +144,6 @@ class TestBufferedReadoutCutout:
 
         kwargs = {
             "method": method,
-            "t_frame": 10.0 * u.s,
-            "dc_rates": [0.1, 0.5],
             **make_extraction_kwargs(_detector_config()),
         }
         from_tight = extract_spectra_from_readouts(tight, tight_file, **kwargs)
@@ -152,8 +151,7 @@ class TestBufferedReadoutCutout:
         for ch_name, spectra in from_tight.items():
             for comp, spectrum in spectra.items():
                 assert u.allclose(from_buffered[ch_name][comp], spectrum)
-            if method == "sharp_birchall":
-                assert u.allclose(
-                    buffered[ch_name].extracted_error_adu,
-                    tight[ch_name].extracted_error_adu,
-                )
+            assert u.allclose(
+                buffered[ch_name].extracted_error_adu,
+                tight[ch_name].extracted_error_adu,
+            )

@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 # component name for non-astrophysical charge (readout FITS, extracted spectra, cubes)
 SYSTEMATICS_KEY = "instrum_systematics"
+# component name for the expected dark charge (dark_current effect)
+DARK_CURRENT_KEY = "dark_current"
 
 
 def _parse_dark_current_rates(dark_current_str: str) -> np.ndarray:
@@ -193,7 +195,8 @@ class Detector:
 
     def expose(self, astroph_signal: dict, t_frame: u.Quantity) -> DetectorFrames:
         """Paint each source's per-bin photon rate onto the pixel grid for one readout
-        (e-/pix).
+        (e-/pix): the noiseless expectation, before any detector effect (dark
+        current and noise included) is applied.
         """
         self._require_footprint()
         source_e = {}

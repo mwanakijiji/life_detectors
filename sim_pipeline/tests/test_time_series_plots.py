@@ -43,6 +43,11 @@ def cube_files(tmp_path, make_output_channels, make_column_solution):
                 "star": np.full((2, N_READ, N_BINS), 10.0 * (i_ch + 1) + i_angle)
                 * u.adu,
                 "instrum_systematics": np.zeros((2, N_READ, N_BINS)) * u.adu,
+                # the dark charge, extracted from its own frame (grows with DC)
+                "dark_current": np.stack(
+                    [np.full((N_READ, N_BINS), 5.0 * dc) for dc in (0.0, 0.5)]
+                )
+                * u.adu,
             }
             for i_ch, name in enumerate(NAMES)
         }

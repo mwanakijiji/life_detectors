@@ -19,10 +19,14 @@ from ...utils.helpers.hdf5_io import (
     BIN_WAVEL_CEN_KEY,
     BIN_WAVEL_HI_KEY,
     BIN_WAVEL_LO_KEY,
+    DETECTOR_EFFECTS_ATTR,
     ELECTRONS_KEY,
+    ERROR_ANALYTIC_KEY,
     ERROR_TOTAL_KEY,
+    EXTRACTED_BINNED_ERROR_ANALYTIC_KEY,
     EXTRACTED_BINNED_ERROR_KEY,
     EXTRACTED_BINNED_KEY,
+    EXTRACTED_KEY,
     X_END_KEY,
     X_START_KEY,
     _extracted_group_name,
@@ -38,11 +42,13 @@ from ...utils.helpers.keys import (
 from ...utils.helpers.output_dirs import run_id_from_path
 from ...utils.loader import current_log_files
 from ..instrumental.channels import FITS_CHANNEL_NAMES
+from ..instrumental.detector import DARK_CURRENT_KEY  # noqa: F401  (re-exported)
 
 logger = logging.getLogger(__name__)
 
-DARK_CURRENT_KEY = "dark_current"
 ERROR_HDU_NAME = "ERROR"
+ERROR_ANALYTIC_HDU_NAME = "ERROR_ANALYTIC"
+EXPECTED_HDU_NAME = "EXPECTED"
 # provenance header keys: the run (output tree) and the log file(s) written while
 # the cube was made (LOGFILE, LOGFILE2, ...; names only, in <logs dir> and copied to
 # the run directory at the end of the run)
@@ -91,12 +97,15 @@ def assemble_extracted_spectra_cubes(
     Readout axis: angle_index * n_readouts_per_angle + readout_index, angles sorted.
 
     Each file ``extracted_cube_qe_{qe}_dc_{dc}.fits`` holds:
-        PRIMARY      total counts, numpy shape (n_cols, n_readouts_total, n_channels),
-        ADU
+        PRIMARY      the measured counts: each channel's spectrum extracted from its
+                     true readout (recorded, noisy frames), numpy shape (n_cols,
+                     n_readouts_total, n_channels), ADU
         <component>  one image HDU per component (each source, instrum_systematics,
-                     dark_current), same shape
-        ERROR        1-sigma on the total, same shape, ADU (Sharp & Birchall extraction
-        only)
+                     dark_current), same shape: each extracted from its own noiseless
+                     frame (expectations, for checking)
+        EXPECTED     the sum of the components: the noiseless expectation of PRIMARY
+        ERROR        1-sigma the extraction reports for PRIMARY, same shape, ADU
+        ERROR_ANALYTIC  analytic 1-sigma of the noise drawn (a check), same shape
         WAVELENGTH   table, one row per detector column (the wavelength axis):
                      x_col_pix (pix), center, width, lower_edge, upper_edge (um), npix
         BINS         table: the wavelength solution's bins, wavel_lo, wavel_cen,
@@ -105,8 +114,10 @@ def assemble_extracted_spectra_cubes(
         READOUTS     table: angle_deg, angle_index, readout_index
 
     The DC values are the ``dc_rates`` stored in the angle files (one extracted
-    slice per DC). The dark_current component is the mean pedestal
-    dc * npix * t_frame / gain; the ERROR already includes dark-current noise.
+    slice per DC, each with its own noise draws). The dark_current component is the
+    dark charge extracted from its own 2D frame (the dark_current detector effect),
+    like the other components. (Angle files without the measured spectrum fall back
+    to PRIMARY = EXPECTED.)
 
     Returns: the written file paths.
     """
@@ -130,11 +141,21 @@ def assemble_extracted_spectra_cubes(
         # "__" datasets (errors, vark) are not signal components
         components = [k for k in group[channels[0]].keys() if not k.startswith("__")]
         has_error = ERROR_TOTAL_KEY in group[channels[0]]
+        has_error_an = ERROR_ANALYTIC_KEY in group[channels[0]]
+        has_measured = EXTRACTED_KEY in group[channels[0]]
+        detector_effects = str(group.attrs.get(DETECTOR_EFFECTS_ATTR, ""))
         dc_rates = np.asarray(group["dc_rates"])
         extraction_method = str(group.attrs.get("extraction_method", "unknown"))
         n_read = int(group.attrs["n_readouts"])
         t_frame_s = float(group.attrs["t_frame_s"])
         gain = float(group.attrs["gain_e_per_adu"])
+        if not has_measured:
+            logger.warning(
+                "%s has no measured spectrum (%s); the cubes' PRIMARY is the noiseless "
+                "sum of the components",
+                hdf5_files[0],
+                EXTRACTED_KEY,
+            )
         # per-column geometry of the spectra's wavelength axis
         x_col_pix = np.asarray(group["x_col_pix"])
         npix = np.asarray(group["npix"])
@@ -157,7 +178,9 @@ def assemble_extracted_spectra_cubes(
     # (n_dc, n_cols, n_readouts_total, n_channels) per component
     cube_shape = (len(dc_rates), n_cols, n_total, len(channels))
     cubes = {comp: np.zeros(cube_shape) for comp in components}
+    measured = np.zeros(cube_shape) if has_measured else None
     error = np.zeros(cube_shape) if has_error else None
+    error_an = np.zeros(cube_shape) if has_error_an else None
     angle_deg = np.zeros(n_total)
     angle_index = np.zeros(n_total, dtype=int)
     readout_index = np.zeros(n_total, dtype=int)
@@ -178,10 +201,15 @@ def assemble_extracted_spectra_cubes(
                     cubes[comp][:, :, sl, i_ch] = np.swapaxes(
                         np.asarray(group[ch_name][comp]), 1, 2
                     )
-                if has_error:
-                    error[:, :, sl, i_ch] = np.swapaxes(
-                        np.asarray(group[ch_name][ERROR_TOTAL_KEY]), 1, 2
-                    )
+                for key, target in (
+                    (EXTRACTED_KEY, measured),
+                    (ERROR_TOTAL_KEY, error),
+                    (ERROR_ANALYTIC_KEY, error_an),
+                ):
+                    if target is not None:
+                        target[:, :, sl, i_ch] = np.swapaxes(
+                            np.asarray(group[ch_name][key]), 1, 2
+                        )
             angle_deg[sl] = float(group.attrs["angle_deg"])
         angle_index[sl] = i_angle
         readout_index[sl] = np.arange(n_read)
@@ -238,16 +266,21 @@ def assemble_extracted_spectra_cubes(
     written = []
     for i_dc, dc_rate in enumerate(dc_rates):
         dc_rate = canonical_dc_rate(dc_rate)
-        dark_adu = dc_rate * npix * t_frame_s / gain  # (n_cols,)
         components_dc = {comp: cube[i_dc] for comp, cube in cubes.items()}
-        components_dc[DARK_CURRENT_KEY] = np.broadcast_to(
-            dark_adu[:, None, None], (n_cols, n_total, len(channels))
-        )
-        total = sum(components_dc.values())
+        expected = sum(components_dc.values())
+        total = measured[i_dc] if measured is not None else expected
 
-        primary = fits.PrimaryHDU(data=total)
+        primary = fits.PrimaryHDU(data=np.ascontiguousarray(total))
         header = primary.header
         header["BUNIT"] = "adu"
+        header["MEASURED"] = (
+            measured is not None,
+            "PRIMARY is the measured (true-readout) spectrum",
+        )
+        header["DETEFFS"] = (
+            detector_effects or "none",
+            "Detector effects that ran (signal-chain order)",
+        )
         header["QE"] = (canonical_qe(qe), "Quantum efficiency")
         header["DC"] = (dc_rate, "Dark current [e-/pix/s]")
         header["TFRAME"] = (t_frame_s, "Integration time of one frame [s]")
@@ -271,12 +304,20 @@ def assemble_extracted_spectra_cubes(
             hdu.header["BUNIT"] = "adu"
             hdu.header["COMPNAME"] = comp
             hdus.append(hdu)
-        if has_error:
-            hdu = fits.ImageHDU(
-                data=np.ascontiguousarray(error[i_dc]), name=ERROR_HDU_NAME
-            )
+        hdu = fits.ImageHDU(data=np.ascontiguousarray(expected), name=EXPECTED_HDU_NAME)
+        hdu.header["BUNIT"] = "adu"
+        hdu.header["COMMENT"] = "Sum of the components: noiseless expectation of PRIMARY"
+        hdus.append(hdu)
+        for target, name, comment in (
+            (error, ERROR_HDU_NAME, "1-sigma the extraction reports for PRIMARY"),
+            (error_an, ERROR_ANALYTIC_HDU_NAME,
+             "Analytic 1-sigma of the noise drawn (a check on PRIMARY's scatter)"),
+        ):
+            if target is None:
+                continue
+            hdu = fits.ImageHDU(data=np.ascontiguousarray(target[i_dc]), name=name)
             hdu.header["BUNIT"] = "adu"
-            hdu.header["COMMENT"] = "1-sigma uncertainty on the total (PRIMARY)"
+            hdu.header["COMMENT"] = comment
             hdus.append(hdu)
         hdus += [wavelength_hdu.copy(), bins_hdu.copy(), readouts_hdu.copy()]
 
@@ -292,14 +333,21 @@ def assemble_extracted_spectra_cubes(
     return written
 
 
+def _optional_hdu(hdul: fits.HDUList, name: str) -> np.ndarray | None:
+    return np.asarray(hdul[name].data, dtype=float) if name in hdul else None
+
+
 def read_extracted_cube(file_name: str) -> dict:
     """
     Read an ``extracted_cube_qe_*_dc_*.fits`` file back into arrays.
 
     Returns a dict with:
-        total_adu            (n_cols, n_readouts_total, n_channels) ADU
-        components_adu       {component name: same shape, ADU}
+        total_adu            (n_cols, n_readouts_total, n_channels) ADU: the measured
+                             spectra (PRIMARY)
+        components_adu       {component name: same shape, ADU} (expectations)
+        expected_adu         same shape: their sum, or None (no EXPECTED HDU)
         error_adu            same shape, or None (no ERROR HDU)
+        error_analytic_adu   same shape, or None (no ERROR_ANALYTIC HDU)
         channels             FITS channel names in axis-2 order (e.g. "CH1BR")
         wavel_lo, wavel_cen, wavel_hi   (n_cols,) um at each column's lower edge,
                              centre and upper edge
@@ -332,11 +380,9 @@ def read_extracted_cube(file_name: str) -> dict:
                 comp: np.asarray(hdul[comp.upper()].data, dtype=float)
                 for comp in component_names
             },
-            "error_adu": (
-                np.asarray(hdul[ERROR_HDU_NAME].data, dtype=float)
-                if ERROR_HDU_NAME in hdul
-                else None
-            ),
+            "expected_adu": _optional_hdu(hdul, EXPECTED_HDU_NAME),
+            "error_adu": _optional_hdu(hdul, ERROR_HDU_NAME),
+            "error_analytic_adu": _optional_hdu(hdul, ERROR_ANALYTIC_HDU_NAME),
             "channels": channels,
             "wavel_lo": np.asarray(wavelength["lower_edge"], dtype=float),
             "wavel_cen": np.asarray(wavelength["center"], dtype=float),
@@ -375,16 +421,16 @@ def assemble_binned_photoelectron_cubes(
     Each file ``binned_photoelectron_cube_qe_{qe}_dc_{dc}.fits`` holds:
         PRIMARY      photoelectrons per bin per frame, numpy shape (n_bins, n_times,
                      n_channels), e-; NaN in bins not fully covered by detector columns
-        ERROR        1-sigma on PRIMARY, same shape, e- (Sharp & Birchall only; includes
-                     dark-current noise for this DC)
+        ERROR        1-sigma the extraction reports for PRIMARY, same shape, e-
+        ERROR_ANALYTIC  analytic 1-sigma of the noise drawn (a check), same shape, e-
         WAVELENGTH   table, one row per bin: lower_edge, center, upper_edge (um), and
                      x_start_pix, x_end_pix (pix) if recorded
         TIME         table, one row per readout: time_start_s, time_mid_s (s),
                      angle_deg, angle_index, readout_index
 
-    The counts are from the noiseless true readout (all astrophysical and instrumental
-    contributions), so they do not depend on DC and contain no dark current; only
-    ERROR changes with DC.
+    The counts are the measured ones, from the true readout (all astrophysical and
+    instrumental contributions, the dark charge and the noise draws of this DC
+    value's realization).
 
     Returns: the written file paths.
     """
@@ -414,6 +460,7 @@ def assemble_binned_photoelectron_cubes(
                 f"({channels[0]}/{ELECTRONS_KEY}/{EXTRACTED_BINNED_KEY})"
             )
         has_error = EXTRACTED_BINNED_ERROR_KEY in e_group
+        has_error_an = EXTRACTED_BINNED_ERROR_ANALYTIC_KEY in e_group
         dc_rates = np.asarray(group["dc_rates"])
         extraction_method = str(group.attrs.get("extraction_method", "unknown"))
         n_read = int(group.attrs["n_readouts"])
@@ -433,6 +480,7 @@ def assemble_binned_photoelectron_cubes(
     cube_shape = (len(dc_rates), n_bins, n_times, len(channels))
     counts_e = np.zeros(cube_shape)
     error_e = np.zeros(cube_shape) if has_error else None
+    error_an_e = np.zeros(cube_shape) if has_error_an else None
     angle_deg = np.zeros(n_times)
     angle_index = np.zeros(n_times, dtype=int)
     readout_index = np.zeros(n_times, dtype=int)
@@ -455,6 +503,10 @@ def assemble_binned_photoelectron_cubes(
                 if has_error:
                     error_e[:, :, sl, i_ch] = np.swapaxes(
                         np.asarray(e_group[EXTRACTED_BINNED_ERROR_KEY]), 1, 2
+                    )
+                if has_error_an:
+                    error_an_e[:, :, sl, i_ch] = np.swapaxes(
+                        np.asarray(e_group[EXTRACTED_BINNED_ERROR_ANALYTIC_KEY]), 1, 2
                     )
             angle_deg[sl] = float(group.attrs["angle_deg"])
         angle_index[sl] = i_angle
@@ -498,7 +550,7 @@ def assemble_binned_photoelectron_cubes(
         header = primary.header
         header["BUNIT"] = "electron"
         header["QE"] = (canonical_qe(qe), "Quantum efficiency")
-        header["DC"] = (dc_rate, "Dark current [e-/pix/s] (ERROR only)")
+        header["DC"] = (dc_rate, "Dark current [e-/pix/s]")
         header["TFRAME"] = (t_frame_s, "Integration time of one frame [s]")
         header["EXTRACT"] = (extraction_method, "Spectral extraction method")
         header["NREADANG"] = (n_read, "Readouts per angle")
@@ -511,20 +563,23 @@ def assemble_binned_photoelectron_cubes(
             header[f"CHAN{i_ch}"] = FITS_CHANNEL_NAMES[ch_name]
         header["COMMENT"] = (
             "Photoelectrons per wavelength bin per frame: each channel's spectrum "
-            "extracted from its true readout (noiseless), rebinned into the "
-            "wavelength solution's bins"
+            "extracted from its true readout (recorded frames, with the noise draws "
+            "and dark charge), rebinned into the wavelength solution's bins"
         )
-        header["COMMENT"] = "No dark current and no noise in the counts"
         for key, value, comment in provenance_cards(save_dir):
             header[key] = (value, comment)
 
         hdus = [primary]
-        if has_error:
-            hdu = fits.ImageHDU(
-                data=np.ascontiguousarray(error_e[i_dc]), name=ERROR_HDU_NAME
-            )
+        for target, name, comment in (
+            (error_e, ERROR_HDU_NAME, "1-sigma the extraction reports for PRIMARY"),
+            (error_an_e, ERROR_ANALYTIC_HDU_NAME,
+             "Analytic 1-sigma of the noise drawn (a check on PRIMARY's scatter)"),
+        ):
+            if target is None:
+                continue
+            hdu = fits.ImageHDU(data=np.ascontiguousarray(target[i_dc]), name=name)
             hdu.header["BUNIT"] = "electron"
-            hdu.header["COMMENT"] = "1-sigma uncertainty on PRIMARY (modelled)"
+            hdu.header["COMMENT"] = comment
             hdus.append(hdu)
         hdus += [wavelength_hdu.copy(), time_hdu.copy()]
 
@@ -549,6 +604,7 @@ def read_binned_photoelectron_cube(file_name: str) -> dict:
     Returns a dict with:
         counts_e             (n_bins, n_times, n_channels) photoelectrons per frame
         error_e              same shape, or None (no ERROR HDU)
+        error_analytic_e     same shape, or None (no ERROR_ANALYTIC HDU)
         channels             FITS channel names in axis-2 order (e.g. "CH1BR")
         wavel_lo, wavel_cen, wavel_hi   (n_bins,) um
         time_start_s, time_mid_s, angle_deg, angle_index, readout_index  (n_times,)
@@ -563,11 +619,8 @@ def read_binned_photoelectron_cube(file_name: str) -> dict:
         times = hdul["TIME"].data
         return {
             "counts_e": np.asarray(hdul[0].data, dtype=float),
-            "error_e": (
-                np.asarray(hdul[ERROR_HDU_NAME].data, dtype=float)
-                if ERROR_HDU_NAME in hdul
-                else None
-            ),
+            "error_e": _optional_hdu(hdul, ERROR_HDU_NAME),
+            "error_analytic_e": _optional_hdu(hdul, ERROR_ANALYTIC_HDU_NAME),
             "channels": [header[f"CHAN{i}"] for i in range(n_chan)],
             "wavel_lo": np.asarray(wavelength["lower_edge"], dtype=float),
             "wavel_cen": np.asarray(wavelength["center"], dtype=float),

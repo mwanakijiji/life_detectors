@@ -31,8 +31,110 @@ TRANSMISSION_CUBE_SLICES = (
     ("xx", "Sky x coordinate of each pixel (not rotated)", "arcsec"),
 )
 
+# names of the interferometer outputs' transmission screens (the slices that are
+# not sky coordinates), in cube order; the output channels use the same names
+OUTPUT_SCREEN_NAMES = tuple(
+    name for name, _, unit in TRANSMISSION_CUBE_SLICES if unit != "arcsec"
+)
+# the dark (nulled) outputs, which get the manual stellar mask
+DARK_OUTPUT_NAMES = ("output_3_dark", "output_4_dark")
+
 # value of wavel_m that selects screens on the incident-flux wavelength grid
 POLYCHROMATIC = "polychromatic"
+
+
+class TransmissionScreens:
+    """
+    Transmission screens of one rotation angle, each looked up by its name (never
+    by position), so the screen applied to an output is always that output's.
+
+    cube: (n_slices, n_pix, n_pix) (monochromatic) or (n_slices, n_wavel, n_pix,
+        n_pix) (polychromatic) array, slice i holding names[i]
+    names: one unique name per slice (default TRANSMISSION_CUBE_SLICES' names:
+        the four outputs, then the "yy" and "xx" sky coordinates)
+    angle_deg: rotation angle the screens were made for
+    wavel_m: wavelength in m of monochromatic screens, or POLYCHROMATIC
+
+    screens["output_3_dark"] is that output's screen; integer indices are refused.
+    """
+
+    def __init__(
+        self,
+        cube: np.ndarray,
+        names: Sequence[str] | None = None,
+        angle_deg: float | None = None,
+        wavel_m: float | str | None = None,
+    ) -> None:
+        names = tuple(
+            name for name, _, _ in TRANSMISSION_CUBE_SLICES
+        ) if names is None else tuple(names)
+        cube = np.asarray(cube)
+        if cube.shape[0] != len(names):
+            raise ValueError(
+                f"{len(names)} screen names {names} for a cube of {cube.shape[0]} "
+                f"slices (shape {cube.shape})"
+            )
+        if len(set(names)) != len(names):
+            raise ValueError(f"Screen names must be unique; got {names}")
+        self.cube = cube
+        self.names = names
+        self.angle_deg = None if angle_deg is None else float(angle_deg)
+        self.wavel_m = wavel_m
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"Look transmission screens up by name ({', '.join(self.names)}), not "
+                f"by {type(name).__name__} {name!r}"
+            )
+        if name not in self.names:
+            raise KeyError(
+                f"No transmission screen {name!r}; screens are {', '.join(self.names)}"
+            )
+        return self.cube[self.names.index(name)]
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.names
+
+    def __iter__(self):
+        return iter(self.names)
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def items(self):
+        """(name, screen) pairs, in slice order."""
+        return ((name, self[name]) for name in self.names)
+
+    @property
+    def output_names(self) -> tuple:
+        """The output screens present (not the sky coordinates), in slice order."""
+        return tuple(name for name in self.names if name in OUTPUT_SCREEN_NAMES)
+
+    @property
+    def polychromatic(self) -> bool:
+        return self.cube.ndim == 4
+
+    @property
+    def screen_shape(self) -> tuple:
+        """Shape of one screen: (n_pix, n_pix) or (n_wavel, n_pix, n_pix)."""
+        return self.cube.shape[1:]
+
+    def subset(self, names: Sequence[str]) -> "TransmissionScreens":
+        """The named screens only (in the order given)."""
+        names = tuple(names)
+        return TransmissionScreens(
+            np.stack([self[name] for name in names]),
+            names,
+            angle_deg=self.angle_deg,
+            wavel_m=self.wavel_m,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"TransmissionScreens({', '.join(self.names)}; screen shape "
+            f"{self.screen_shape}; angle {self.angle_deg} deg)"
+        )
 
 # max elements of the complex field work buffer in generate_instrument_transmission
 # (2e7 complex128 = 320 MB); the wavelengths are processed in chunks of this size
@@ -137,16 +239,16 @@ def format_transmission_fits_name(angle_deg: float) -> str:
 
 def write_transmission_responses_fits(
     file_name: str,
-    transmission_cube: np.ndarray,
+    screens: TransmissionScreens,
     header_cards: dict | None = None,
     wavel_um: np.ndarray | None = None,
 ) -> str:
     """
     Write the transmission responses for one angle to a single FITS file.
 
-    transmission_cube: shape (6, n_pix, n_pix) (monochromatic) or (6, n_wavel, n_pix,
-    n_pix) (polychromatic), slices ordered as TRANSMISSION_CUBE_SLICES (outputs 1-4,
-    then y and x sky coordinates).
+    screens: the TransmissionScreens of the angle, with every slice of
+    TRANSMISSION_CUBE_SLICES (outputs 1-4, then y and x sky coordinates), each
+    written to its HDU by name (EXTNAME from the slice name).
 
     HDUs: empty PRIMARY (header_cards, e.g. ANGLE, WAVEL_M), then OUTPUT_1_BRIGHT,
     OUTPUT_2_BRIGHT, OUTPUT_3_DARK, OUTPUT_4_DARK (each (n_pix, n_pix), or (n_wavel,
@@ -155,19 +257,22 @@ def write_transmission_responses_fits(
     given (polychromatic), also a WAVELENGTH table (column wavel, um), one row per
     screen slice. Returns file_name.
     """
-    if transmission_cube.shape[0] != len(TRANSMISSION_CUBE_SLICES):
-        raise ValueError(
-            f"Expected {len(TRANSMISSION_CUBE_SLICES)} slices in the transmission "
-            f"cube, got shape {transmission_cube.shape}"
+    if not isinstance(screens, TransmissionScreens):
+        raise TypeError(
+            "write_transmission_responses_fits needs TransmissionScreens (named "
+            f"slices), got {type(screens).__name__}"
         )
-    polychromatic = transmission_cube.ndim == 4
+    missing = [n for n, _, _ in TRANSMISSION_CUBE_SLICES if n not in screens]
+    if missing:
+        raise ValueError(f"Transmission screens lack slice(s) {missing}")
+    polychromatic = screens.polychromatic
     primary = fits.PrimaryHDU()
     for key, val in (header_cards or {}).items():
         primary.header[key] = val
     hdus = [primary]
-    for i, (name, quantity, unit) in enumerate(TRANSMISSION_CUBE_SLICES):
+    for name, quantity, unit in TRANSMISSION_CUBE_SLICES:
         extname = f"{name.upper()}_ARCSEC" if unit == "arcsec" else name.upper()
-        data = np.asarray(transmission_cube[i], dtype=float)
+        data = np.asarray(screens[name], dtype=float)
         if polychromatic and unit == "arcsec":
             data = data[0]  # coordinates do not depend on wavelength
         hdu = fits.ImageHDU(data, name=extname)
@@ -203,7 +308,7 @@ def generate_instrument_transmission(
     normalize: bool = True,
     plot: bool = False,
     angle_deg: float = 0,
-) -> np.ndarray:
+) -> TransmissionScreens:
     # instrument transmission respose over the sky (R_theta_vec, Dannert 2025 Eqn. B12,
     # ignoring polarization for now)
 
@@ -224,14 +329,14 @@ def generate_instrument_transmission(
 
     OUTPUT:
     # Returns:
-    #   transmission_instrument_response: np.ndarray of shape (6, Ny, Nx), or
-    #   (6, n_wavel, Ny, Nx) if wavel_m == "polychromatic"
-    #     [0]: transmission, bright output 1
-    #     [1]: transmission, bright output 2
-    #     [2]: transmission, dark output 3
-    #     [3]: transmission, dark output 4
-    #     [4]: y-coordinates on sky [arcsec] (same for every wavelength)
-    #     [5]: x-coordinates on sky [arcsec] (same for every wavelength)
+    #   TransmissionScreens: the screens, each looked up by name (screens[name]),
+    #   each (Ny, Nx), or (n_wavel, Ny, Nx) if wavel_m == "polychromatic":
+    #     "output_1_bright", "output_2_bright": transmission, bright outputs 1, 2
+    #     "output_3_dark", "output_4_dark": transmission, dark outputs 3, 4
+    #     "yy", "xx": y- and x-coordinates on sky [arcsec] (same for every
+    #         wavelength)
+    #   (screens.cube holds them as (6, ...) slices in TRANSMISSION_CUBE_SLICES
+    #   order, screens.names their names; screens.angle_deg the angle)
     """
 
     # wavelength(s) of the screens: always computed along a wavelength axis, which is
@@ -373,10 +478,7 @@ def generate_instrument_transmission(
         # a small override mask is put over the star for now to avoid geometrical
         # leakage ## ## TODO: remove this once the geometry is properly implemented
         # Apply only to dark outputs; bright ports should keep their geometric response.
-        if override_stellar_mask and output_name in (
-            "output_3_dark",
-            "output_4_dark",
-        ):
+        if override_stellar_mask and output_name in DARK_OUTPUT_NAMES:
             nulling_factor = float(config["nulling"]["nulling_factor"])
             logging.info(
                 "Star is manually being nulled to %s on %s", nulling_factor, output_name
@@ -392,9 +494,10 @@ def generate_instrument_transmission(
     transmission_instrument_response_cube = np.empty(
         (len(TRANSMISSION_CUBE_SLICES), n_wavel, n_pix, n_pix)
     )
-    output_slice_index = {
-        slice_name: t for t, (slice_name, _, _) in enumerate(TRANSMISSION_CUBE_SLICES[:4])
+    slice_index = {
+        slice_name: t for t, (slice_name, _, _) in enumerate(TRANSMISSION_CUBE_SLICES)
     }
+    output_slice_index = {name: slice_index[name] for name in OUTPUT_SCREEN_NAMES}
     filled_outputs = set()
     # combiner matrix rows (A_j exp(i phi_mj)), in slice order, for the flux check
     combiner = np.zeros((len(output_slice_index), N_apertures), dtype=complex)
@@ -412,7 +515,9 @@ def generate_instrument_transmission(
             output_name=output["name"],
             out=transmission_instrument_response_cube[output_slice_index[output["name"]]],
         )
-        combiner[output_slice_index[output["name"]]] = A_vec * np.exp(
+        # row of the combiner: the output's place in OUTPUT_SCREEN_NAMES, matching
+        # the order of the output screens handed to the flux check below
+        combiner[OUTPUT_SCREEN_NAMES.index(output["name"])] = A_vec * np.exp(
             1j * np.deg2rad(output["phase_vector_deg"])
         )
         filled_outputs.add(output["name"])
@@ -423,13 +528,15 @@ def generate_instrument_transmission(
             f"output(s) {sorted(missing_outputs)}"
         )
     # sky coordinates straight from the grid (not rotated), same at every wavelength
-    transmission_instrument_response_cube[4] = axis_arcsec[:, None]  # y vals
-    transmission_instrument_response_cube[5] = axis_arcsec[None, :]  # x vals
+    transmission_instrument_response_cube[slice_index["yy"]] = axis_arcsec[:, None]
+    transmission_instrument_response_cube[slice_index["xx"]] = axis_arcsec[None, :]
 
     # flux conservation: the output screens must sum to the same value everywhere,
     # except inside the manual stellar mask, which removes flux on purpose
     check_screen_flux_conservation(
-        transmission_instrument_response_cube[: len(output_slice_index)],
+        transmission_instrument_response_cube[
+            [output_slice_index[name] for name in OUTPUT_SCREEN_NAMES]
+        ],
         combiner,
         max_response,
         exclude_mask=stellar_mask(n_pix) if override_stellar_mask else None,
@@ -522,6 +629,12 @@ def generate_instrument_transmission(
         transmission_instrument_response_cube = transmission_instrument_response_cube[
             :, 0
         ]
+    screens = TransmissionScreens(
+        transmission_instrument_response_cube,
+        [name for name, _, _ in TRANSMISSION_CUBE_SLICES],
+        angle_deg=angle_deg,
+        wavel_m=POLYCHROMATIC if polychromatic else float(wavel_m_arr[0]),
+    )
 
     if plot:
         # save all responses for this angle to one FITS file (one HDU per output,
@@ -547,7 +660,7 @@ def generate_instrument_transmission(
             )
         file_name_fits = write_transmission_responses_fits(
             save_dir + format_transmission_fits_name(angle_deg),
-            transmission_instrument_response_cube,
+            screens,
             header_cards=header_cards,
             wavel_um=None if wavel_um is None else wavel_um.value,
         )
@@ -560,15 +673,12 @@ def generate_instrument_transmission(
         )
         # save the differential dark (one file per angle, so angles do not overwrite
         # each other); (n_pix, n_pix), or (n_wavel, n_pix, n_pix) if polychromatic
-        differential_dark = (
-            transmission_instrument_response_cube[2]
-            - transmission_instrument_response_cube[3]
-        )
+        differential_dark = screens["output_3_dark"] - screens["output_4_dark"]
         file_name_diff = save_dir + f"differential_dark_angle_{float(angle_deg):06.2f}.fits"
         fits.writeto(file_name_diff, differential_dark, overwrite=True)
         logging.info("Saved differential dark to %s", file_name_diff)
 
-    return transmission_instrument_response_cube
+    return screens
 
 
 def sky_summed_post_screen_cube(
@@ -607,10 +717,10 @@ def pass_through_transmission_screens(
     sources_to_include: Sequence[str],
     fyi_angle: float,
     source_dict_pre_screen: dict,
-    transmission_screens: np.ndarray,
+    transmission_screens: TransmissionScreens,
     plot: bool = False,
     keep_sky_cubes: bool = True,
-) -> np.ndarray:
+) -> TransmissionScreens:
     """
     Pass each astrophysical source through the transmission screens, and update
     prop_dict with the propagated terms
@@ -625,40 +735,61 @@ def pass_through_transmission_screens(
         Forced True if plot (the FYI plots show the post-screen images).
 
     INPUTS:
-        fyi_angle (float): angle of the transmission screen (for plotting strings only)
+        fyi_angle (float): angle of the transmission screen (for plotting strings;
+            checked against the angle the screens were made for)
         source_cube_no_screen (dict of Quantities): on-sky scene before transmission
             screen; for each key (astro source), value (Quantity array) has shape
             (n_wavel, n_pix, n_pix)
-        transmission_screens (np.ndarray): output of generate_instrument_transmission,
-            shape (6, n_pix, n_pix) (monochromatic: the same screen at every
-            wavelength) or (6, n_wavel, n_pix, n_pix) (polychromatic: one screen per
-            wavelength of the scene cubes)
+        transmission_screens (TransmissionScreens): output of
+            generate_instrument_transmission; each output's screen is taken by its
+            name (OUTPUT_SCREEN_NAMES), each (n_pix, n_pix) (monochromatic: the same
+            screen at every wavelength) or (n_wavel, n_pix, n_pix) (polychromatic:
+            one screen per wavelength of the scene cubes)
         plot (bool): whether to plot the scene (FYI plots go to fyi_plots/)
 
-    Returns the four transmission-screen slices, shape (4, n_pix, n_pix) or (4,
-    n_wavel, n_pix, n_pix).
-    """
+    Every source's post-screen flux is stored under the name of the screen it went
+    through, which is also the name of the output channel it reaches downstream.
 
-    transmission_screen_order = [
-        "output_1_bright",
-        "output_2_bright",
-        "output_3_dark",
-        "output_4_dark",
-    ]  # ## TODO: insert check to ensure always consistent
-    # just keep the transmission slices for now
-    # ## TODO: include the yy and xx slices as a check somehow
-    transmission_screens = transmission_screens[0:4]
-    polychromatic = transmission_screens.ndim == 4
+    Raises TypeError for an unnamed (plain array) set of screens, KeyError if an
+    output's screen is missing, and ValueError if the screens were made for another
+    angle than fyi_angle.
+
+    Returns the four output screens (TransmissionScreens).
+    """
+    if not isinstance(transmission_screens, TransmissionScreens):
+        raise TypeError(
+            "pass_through_transmission_screens needs TransmissionScreens (each "
+            "screen named by its output), from generate_instrument_transmission; got "
+            f"{type(transmission_screens).__name__}"
+        )
+    missing = [n for n in OUTPUT_SCREEN_NAMES if n not in transmission_screens]
+    if missing:
+        raise KeyError(
+            f"Transmission screens lack the output screen(s) {missing}; they have "
+            f"{list(transmission_screens.names)}"
+        )
+    if transmission_screens.angle_deg is not None and not np.isclose(
+        transmission_screens.angle_deg, float(fyi_angle)
+    ):
+        raise ValueError(
+            f"The transmission screens were made for angle "
+            f"{transmission_screens.angle_deg} deg, but are being applied at angle "
+            f"{fyi_angle} deg"
+        )
+    # the output screens, by name (the sky coordinates are not applied)
+    transmission_screen_order = list(OUTPUT_SCREEN_NAMES)
+    transmission_screens = transmission_screens.subset(transmission_screen_order)
+    polychromatic = transmission_screens.polychromatic
 
     # polychromatic screens multiply the scene cubes slice by slice, so the wavelength
     # grids must match (both come from incident_cube_wavelengths)
     if polychromatic:
         for source_name, source_val in source_dict_pre_screen.items():
-            if source_val.shape != transmission_screens.shape[1:]:
+            if source_val.shape != transmission_screens.screen_shape:
                 raise ValueError(
                     f"Scene cube of {source_name} has shape {source_val.shape}, but the "
                     "polychromatic transmission screens have shape "
-                    f"{transmission_screens.shape[1:]} (n_wavel, n_pix, n_pix): the "
+                    f"{transmission_screens.screen_shape} (n_wavel, n_pix, n_pix): the "
                     "wavelength grids or sky grids differ"
                 )
 
@@ -672,9 +803,7 @@ def pass_through_transmission_screens(
         source_dict_post_screen[source_name] = {}
 
         for transmission_screen_name in transmission_screen_order:
-            screen = transmission_screens[
-                transmission_screen_order.index(transmission_screen_name)
-            ]
+            screen = transmission_screens[transmission_screen_name]
             if keep_sky_cubes:
                 post_screen = source_val * screen
             else:
@@ -763,9 +892,7 @@ def pass_through_transmission_screens(
                 source_units = source_val[transmission_screen_name][
                     idx, :, :
                 ].unit.to_string()
-                transmission_img = transmission_screens[
-                    transmission_screen_order.index(transmission_screen_name)
-                ]
+                transmission_img = transmission_screens[transmission_screen_name]
                 if polychromatic:
                     transmission_img = transmission_img[idx]
                 file_name_plot = fyi_plot_path(

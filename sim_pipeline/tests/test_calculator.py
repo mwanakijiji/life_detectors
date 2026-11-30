@@ -12,8 +12,6 @@ from unittest.mock import patch
 import h5py
 import numpy as np
 import pytest
-from astropy import units as u
-from astropy.table import QTable
 
 from modules.core.calculator.s2n_cube import (
     S2NCube,
@@ -23,151 +21,81 @@ from modules.core.calculator.s2n_cube import (
     save_s2n_cube,
 )
 from modules.core.calculator.snr_from_hdf5 import (
+    analytic_snr_per_bin,
     build_s2n_cube_from_hdf5,
     calculate_s2n_post_rotation,
-    read_hdf5_slots,
+    chopped,
+    empirical_snr_per_bin,
+    read_chopped_time_series,
+    total_snr,
 )
-from modules.utils.helpers.keys import canonical_angle_deg, format_angle_qe_hdf5_name
+from modules.utils.helpers.hdf5_io import (
+    BIN_WAVEL_CEN_KEY,
+    BIN_WAVEL_HI_KEY,
+    BIN_WAVEL_LO_KEY,
+    ELECTRONS_KEY,
+    EXTRACTED_BINNED_ERROR_ANALYTIC_KEY,
+    EXTRACTED_BINNED_KEY,
+    _extracted_group_name,
+)
+from modules.utils.helpers.keys import format_angle_qe_hdf5_name
 
-PLANET_COL = "astro_exoplanet_model_10pc_adu"
-CHOPPED_PLANET_COL = f"chopped_{PLANET_COL}"
-STAR_COL_OUT3 = "astro_star_adu"
-STAR_COL_3 = "output_3_dark_astro_star_adu"
-STAR_COL_4 = "output_4_dark_astro_star_adu"
-
-
-def _make_wavelength_meta(n_bins: int = 1):
-    centers = np.linspace(10.0, 10.0 + n_bins - 1, n_bins) * u.um
-    widths = np.ones(n_bins) * u.um
-    edges = np.empty(n_bins + 1) * u.um
-    edges[1:-1] = 0.5 * (centers[:-1] + centers[1:])
-    edges[0] = centers[0] - 0.5 * widths[0]
-    edges[-1] = centers[-1] + 0.5 * widths[-1]
-    return centers, widths, edges
-
-
-def _base_table(n_bins: int = 1) -> QTable:
-    centers, widths, edges = _make_wavelength_meta(n_bins)
-    tbl = QTable()
-    tbl["bin"] = np.arange(n_bins)
-    tbl["center"] = centers
-    tbl["width"] = widths
-    tbl["npix"] = np.full(n_bins, 100) * u.pix
-    tbl.meta["wavel_bin_edges"] = edges
-    tbl.meta["qe"] = 0.70
-    tbl.meta["angle_deg"] = 0.0
-    tbl.meta["dark_current_e_pix_s"] = 1e-4
-    return tbl
+PLANET = "exoplanet_model_10pc"
 
 
 def _write_angle_hdf5(
     path,
     *,
-    angle_deg: float,
-    dc_rate: float = 1e-4,
-    qe: float = 0.70,
-    planet_chopped,
-    planet_out3,
-    star_out3=None,
-    star_out4=None,
-    instrum_dark=0.5,
-    instrum_read=0.3,
-    n_bins: int = 1,
+    angle_deg,
+    qe=0.70,
+    dc_rates=(0.0,),
+    planet3,
+    planet4,
+    measured3=None,
+    measured4=None,
+    sigma3=1.0,
+    sigma4=1.0,
 ):
-    """Write one angle_*.hdf5 file matching record_info_at_angle_and_qe layout."""
-    dc_qe_str = f"dc_{dc_rate:06.3f}_qe_{qe:04.2f}"
-    star_out3 = star_out3 if star_out3 is not None else np.zeros(n_bins)
-    star_out4 = star_out4 if star_out4 is not None else np.zeros(n_bins)
+    """
+    One angle file in the record_info_at_angle_and_qe layout, with one readout and
+    one wavelength bin per detector column (columns [10, 11], [11, 12], ...; bins the
+    same), so the planet's per-column counts equal its binned counts. Values are
+    electrons (n_bins,) per DC value.
+    """
+    n_bins = len(planet3)
+    lo = 10.0 + np.arange(n_bins)
+    hi = lo + 1.0
+    n_dc = len(dc_rates)
 
-    def _write_table(tbl, dataset_name, overwrite=False):
-        tbl.meta["angle_deg"] = float(angle_deg)
-        tbl.meta["qe"] = float(qe)
-        tbl.write(
-            path,
-            path=f"{dc_qe_str}/{dataset_name}",
-            serialize_meta=True,
-            overwrite=overwrite,
-            append=not overwrite,
-        )
+    def per_dc(values):
+        return np.broadcast_to(
+            np.asarray(values, dtype=float), (n_dc, 1, n_bins)
+        ).copy()
 
-    first = True
-    for ch_name in (
-        "output_1_bright",
-        "output_2_bright",
-        "output_3_dark",
-        "output_4_dark",
-    ):
-        tbl = _base_table(n_bins)
-        if ch_name == "output_3_dark":
-            tbl[PLANET_COL] = np.asarray(planet_out3) * u.adu
-            tbl[STAR_COL_OUT3] = np.asarray(star_out3) * u.adu
-        _write_table(tbl, ch_name, overwrite=first)
-        first = False
-
-    chopped = _base_table(n_bins)
-    chopped[CHOPPED_PLANET_COL] = np.asarray(planet_chopped) * u.adu
-    chopped[f"output_3_dark_{PLANET_COL}"] = np.asarray(planet_out3) * u.adu
-    chopped[STAR_COL_3] = np.asarray(star_out3) * u.adu
-    chopped[STAR_COL_4] = np.asarray(star_out4) * u.adu
-    chopped["chopped_instrum_dc_rms_adu"] = np.full(n_bins, instrum_dark) * u.adu
-    chopped["chopped_instrum_rn_rms_adu"] = np.full(n_bins, instrum_read) * u.adu
-    _write_table(chopped, "chopped", overwrite=False)
-
-
-def _expected_snr_lambda(
-    *,
-    planet_chopped_by_angle,
-    planet_out3_by_angle,
-    star_out3_by_angle,
-    star_out4_by_angle=None,
-    gain,
-    instrum_dark,
-    instrum_read,
-):
-    """Mirror _compute_snr_lambda_for_slot SNR math (Dannert+ 2022 Eqn. 19-20)."""
-    # not used in symmetric-noise term; kept for call-site clarity
-    del star_out4_by_angle
-
-    gain_val = float(gain)
-    angles = sorted(planet_chopped_by_angle.keys())
-    n_bins = len(next(iter(planet_chopped_by_angle.values())))
-
-    cols_S_p_elec = [np.asarray(planet_chopped_by_angle[a]) * gain_val for a in angles]
-    cols_S_p_3_elec = [np.asarray(planet_out3_by_angle[a]) * gain_val for a in angles]
-    S_p_sqd_arr_mean_elec = np.mean(np.power(np.column_stack(cols_S_p_elec), 2), axis=1)
-    S_p_3_sqd_arr_mean_elec = np.mean(
-        np.power(np.column_stack(cols_S_p_3_elec), 2), axis=1
-    )
-
-    S_sym_noise_var_3_elec = np.zeros(n_bins, dtype=float)
-    if star_out3_by_angle is not None:
-        cols_sym_noise_var_3_elec = []
-        for a in angles:
-            sym_flux_elec = np.asarray(star_out3_by_angle[a]) * gain_val
-            cols_sym_noise_var_3_elec.append(np.sqrt(sym_flux_elec))
-        S_sym_noise_var_3_elec = np.mean(
-            np.column_stack(cols_sym_noise_var_3_elec), axis=1
-        )
-
-    instrum_dark = np.asarray(instrum_dark, dtype=float)
-    instrum_read = np.asarray(instrum_read, dtype=float)
-
-    snr_bins = []
-    for wavel_bin_num in range(n_bins):
-        S_p_rms_phi = np.sqrt(S_p_sqd_arr_mean_elec[wavel_bin_num])
-        S_p_3_rms_phi = np.sqrt(S_p_3_sqd_arr_mean_elec[wavel_bin_num])
-
-        S_dark_noise_var = (instrum_dark[wavel_bin_num] * gain_val) ** 2
-        S_read_noise_var = (instrum_read[wavel_bin_num] * gain_val) ** 2
-
-        S_sym_3_var_this = S_sym_noise_var_3_elec[wavel_bin_num]
-        astro_noise_term = 2 * (S_sym_3_var_this + S_p_3_rms_phi)
-        instrum_noise_term = 2 * (S_dark_noise_var + S_read_noise_var)
-        denominator = np.sqrt(astro_noise_term + instrum_noise_term)
-        snr_bins.append(S_p_rms_phi / denominator)
-
-    snr_bins = np.asarray(snr_bins)
-    return snr_bins, float(np.sqrt(np.sum(np.power(snr_bins, 2))))
+    with h5py.File(path, "w") as handle:
+        group = handle.create_group(_extracted_group_name(qe))
+        group.attrs["angle_deg"] = float(angle_deg)
+        group.attrs["n_readouts"] = 1
+        group.create_dataset("dc_rates", data=np.asarray(dc_rates, dtype=float))
+        group.create_dataset("lower_edge", data=lo)
+        group.create_dataset("upper_edge", data=hi)
+        group.create_dataset(BIN_WAVEL_LO_KEY, data=lo)
+        group.create_dataset(BIN_WAVEL_CEN_KEY, data=0.5 * (lo + hi))
+        group.create_dataset(BIN_WAVEL_HI_KEY, data=hi)
+        for ch, planet, measured, sigma in (
+            ("output_3_dark", planet3, measured3, sigma3),
+            ("output_4_dark", planet4, measured4, sigma4),
+        ):
+            e_group = group.create_group(ch).create_group(ELECTRONS_KEY)
+            e_group.create_dataset(PLANET, data=per_dc(planet))
+            e_group.create_dataset("star", data=per_dc(np.full(n_bins, 1e3)))
+            e_group.create_dataset(
+                EXTRACTED_BINNED_KEY,
+                data=per_dc(planet if measured is None else measured),
+            )
+            e_group.create_dataset(
+                EXTRACTED_BINNED_ERROR_ANALYTIC_KEY, data=per_dc(np.full(n_bins, sigma))
+            )
 
 
 @pytest.fixture
@@ -198,189 +126,128 @@ def patch_plotting():
         yield
 
 
-class TestCalculateS2nPostRotation:
-    @pytest.mark.usefixtures("patch_plotting")
-    def test_snr_matches_reference_implementation(self, tmp_path, s2n_config, capsys):
+@pytest.fixture
+def two_angle_dir(tmp_path):
+    read_dir = tmp_path / "hdf5"
+    read_dir.mkdir()
+    # chopped planet: angle 0 -> [3, 1] - [1, 0] = [2, 1]; angle 90 -> [0, 4] - [3, 2]
+    _write_angle_hdf5(
+        read_dir / format_angle_qe_hdf5_name(0.0, 0.70),
+        angle_deg=0.0,
+        planet3=[3.0, 1.0],
+        planet4=[1.0, 0.0],
+        sigma3=1.0,
+        sigma4=2.0,
+    )
+    _write_angle_hdf5(
+        read_dir / format_angle_qe_hdf5_name(90.0, 0.70),
+        angle_deg=90.0,
+        planet3=[0.0, 4.0],
+        planet4=[3.0, 2.0],
+        sigma3=1.0,
+        sigma4=2.0,
+    )
+    return read_dir
+
+
+class TestAnalyticSnr:
+    def test_matched_filter_formula(self):
+        planet = np.array([[2.0, 1.0], [-3.0, 2.0]])
+        variance = np.array([[5.0, 5.0], [5.0, 20.0]])
+        expected = np.sqrt([(4 + 9) / 5.0, 1 / 5.0 + 4 / 20.0])
+        assert np.allclose(analytic_snr_per_bin(planet, variance), expected)
+
+    def test_zero_variance_and_nan_bins_are_nan(self):
+        planet = np.array([[1.0, np.nan, 1.0]])
+        variance = np.array([[0.0, 1.0, 1.0]])
+        snr = analytic_snr_per_bin(planet, variance)
+        assert np.isnan(snr[0]) and np.isnan(snr[1]) and snr[2] == pytest.approx(1.0)
+
+    def test_total_snr_ignores_nan(self):
+        assert total_snr(np.array([3.0, np.nan, 4.0])) == pytest.approx(5.0)
+        assert np.isnan(total_snr(np.array([np.nan])))
+
+    def test_empirical_is_a_nan_stub(self, caplog):
+        with caplog.at_level("WARNING"):
+            snr = empirical_snr_per_bin(np.ones((4, 3)), np.ones((4, 3)), np.zeros(4))
+        assert snr.shape == (3,) and np.all(np.isnan(snr))
+        assert "stub" in caplog.text
+
+
+class TestReadChoppedTimeSeries:
+    def test_stacks_angles_in_order_and_chops(self, two_angle_dir):
+        series = read_chopped_time_series(str(two_angle_dir), qe=0.70)
+        assert list(series["angle_deg"]) == [0.0, 90.0]
+        assert series["planet_components"] == [PLANET]
+        chop = chopped(series, 0)
+        assert np.allclose(chop["planet"], [[2.0, 1.0], [-3.0, 2.0]])
+        assert np.allclose(chop["variance_analytic"], 5.0)
+        # measured = planet in these files
+        assert np.allclose(chop["measured"], chop["planet"])
+
+    def test_filters_by_qe(self, tmp_path):
         read_dir = tmp_path / "hdf5"
         read_dir.mkdir()
-
-        _write_angle_hdf5(
-            read_dir / "angle_0.hdf5",
-            angle_deg=0.0,
-            planet_chopped=[4.0],
-            planet_out3=[3.0],
-            star_out3=[3.0],
-            star_out4=[1.0],
-        )
-        _write_angle_hdf5(
-            read_dir / "angle_90.hdf5",
-            angle_deg=90.0,
-            planet_chopped=[-5.0],
-            planet_out3=[1.0],
-            star_out3=[3.0],
-            star_out4=[1.0],
-        )
-
-        gain = float(s2n_config["detector"]["gain"])
-        # note the inputs here are in photoelectrons, not ADU
-        _, pipeline_s2n_tot = _expected_snr_lambda(
-            planet_chopped_by_angle={0.0: [4.0], 90.0: [-5.0]},
-            planet_out3_by_angle={0.0: [3.0], 90.0: [1.0]},
-            star_out3_by_angle={0.0: [3.0], 90.0: [3.0]},
-            star_out4_by_angle={0.0: [2.0], 90.0: [2.0]},
-            gain=gain,
-            instrum_dark=np.array([0.5]),
-            instrum_read=np.array([0.3]),
-        )
-
-        calculate_s2n_post_rotation(str(read_dir), config=s2n_config)
-
-        captured = capsys.readouterr().out
-        match = re.search(r"SNR_tot for DC dc_00\.000_qe_0\.70: ([0-9.]+)", captured)
-        assert match is not None
-        assert float(match.group(1)) == pytest.approx(pipeline_s2n_tot)
-
-        # by hand (mirror _compute_snr_lambda_for_slot unit conventions)
-        g = gain * u.electron / u.adu
-        planet_chopped_adu = np.array([4, -5]) * u.adu
-        planet_out3_adu = np.array([3, 1]) * u.adu
-        star_out3_adu = np.array([3, 3]) * u.adu
-        dark_rms_adu = 0.5 * u.adu
-        read_rms_adu = 0.3 * u.adu
-
-        S_p_rms = np.sqrt(np.mean(np.power(planet_chopped_adu * g, 2)))
-        S_p3_rms = np.sqrt(np.mean(np.power(planet_out3_adu * g, 2)))
-        S_sym = np.mean(np.sqrt((star_out3_adu * g).to_value(u.electron))) * u.electron
-        astro_noise_term = 2 * (S_sym + S_p3_rms)
-
-        S_dark_noise_var = np.power(dark_rms_adu * g, 2).value * u.electron
-        S_read_noise_var = np.power(read_rms_adu * g, 2).value * u.electron
-        instrum_noise_term = 2 * (S_dark_noise_var + S_read_noise_var)
-
-        denominator = (
-            np.sqrt((astro_noise_term + instrum_noise_term).value) * u.electron
-        )
-        manual_s2n_tot = (S_p_rms / denominator).decompose().value
-
-        assert pipeline_s2n_tot == pytest.approx(manual_s2n_tot)
-
-    @pytest.mark.usefixtures("patch_plotting")
-    def test_symmetric_noise_uses_all_angles_not_last_only(
-        self, tmp_path, s2n_config, capsys
-    ):
-        """Regression: star shot noise should use angle-averaged sigma^2, not last file
-        only.
-        """
-        read_dir = tmp_path / "hdf5"
-        read_dir.mkdir()
-
-        _write_angle_hdf5(
-            read_dir / "angle_0.hdf5",
-            angle_deg=0.0,
-            planet_chopped=[1.0],
-            planet_out3=[1.0],
-            star_out3=[4.0],
-            star_out4=[4.0],
-        )
-        _write_angle_hdf5(
-            read_dir / "angle_90.hdf5",
-            angle_deg=90.0,
-            planet_chopped=[1.0],
-            planet_out3=[1.0],
-            star_out3=[0.0],
-            star_out4=[0.0],
-        )
-
-        gain = float(s2n_config["detector"]["gain"])
-        expected_with_avg, _ = _expected_snr_lambda(
-            planet_chopped_by_angle={0.0: [1.0], 90.0: [1.0]},
-            planet_out3_by_angle={0.0: [1.0], 90.0: [1.0]},
-            star_out3_by_angle={0.0: [4.0], 90.0: [0.0]},
-            star_out4_by_angle={0.0: [4.0], 90.0: [0.0]},
-            gain=gain,
-            instrum_dark=np.array([0.5]),
-            instrum_read=np.array([0.3]),
-        )
-        expected_last_only, _ = _expected_snr_lambda(
-            planet_chopped_by_angle={0.0: [1.0], 90.0: [1.0]},
-            planet_out3_by_angle={0.0: [1.0], 90.0: [1.0]},
-            star_out3_by_angle={0.0: [0.0], 90.0: [0.0]},
-            star_out4_by_angle={0.0: [0.0], 90.0: [0.0]},
-            gain=gain,
-            instrum_dark=np.array([0.5]),
-            instrum_read=np.array([0.3]),
-        )
-
-        assert expected_with_avg[0] != pytest.approx(expected_last_only[0])
-        assert expected_with_avg[0] < expected_last_only[0]
-
-        calculate_s2n_post_rotation(str(read_dir), config=s2n_config)
-        captured = capsys.readouterr().out
-        match = re.search(r"SNR_tot for DC dc_00\.000_qe_0\.70: ([0-9.]+)", captured)
-        assert match is not None
-        assert float(match.group(1)) == pytest.approx(expected_with_avg[0])
-
-
-class TestReadHdf5Slots:
-    def test_angle_keys_use_meta_canonical_value(self, tmp_path):
-
-        read_dir = tmp_path / "hdf5"
-        read_dir.mkdir()
-        angle_linspace = float(np.linspace(0, 360, num=7, endpoint=False)[1])
-        canonical = canonical_angle_deg(angle_linspace)
-
-        _write_angle_hdf5(
-            read_dir / format_angle_qe_hdf5_name(angle_linspace, 0.70),
-            angle_deg=angle_linspace,
-            planet_chopped=[1.0],
-            planet_out3=[1.0],
-        )
-
-        slots = read_hdf5_slots(str(read_dir))
-        slot = slots["dc_00.000_qe_0.70"]
-        assert list(slot["S_p"].keys()) == [canonical]
-        assert canonical != angle_linspace or angle_linspace == round(angle_linspace, 2)
-
-    def test_read_hdf5_slots_filters_by_qe(self, tmp_path):
-
-        read_dir = tmp_path / "hdf5"
-        read_dir.mkdir()
-
-        for qe in (0.60, 0.70):
+        for qe, value in ((0.60, 1.0), (0.70, 5.0)):
             _write_angle_hdf5(
                 read_dir / format_angle_qe_hdf5_name(0.0, qe),
                 angle_deg=0.0,
                 qe=qe,
-                planet_chopped=[1.0],
-                planet_out3=[1.0],
+                planet3=[value],
+                planet4=[0.0],
             )
+        series = read_chopped_time_series(str(read_dir), qe=0.70)
+        assert np.allclose(chopped(series, 0)["planet"], [[5.0]])
+        with pytest.raises(FileNotFoundError):
+            read_chopped_time_series(str(read_dir), qe=0.50)
 
-        slots_070 = read_hdf5_slots(str(read_dir), qe=0.70)
-        assert set(slots_070) == {"dc_00.000_qe_0.70"}
 
-        slots_060 = read_hdf5_slots(str(read_dir), qe=0.60)
-        assert set(slots_060) == {"dc_00.000_qe_0.60"}
-
-    @pytest.mark.usefixtures("patch_plotting")
-    def test_build_s2n_cube_uses_config_qe_not_other_angle_files(
-        self, tmp_path, s2n_config
+class TestBuildS2nCube:
+    def test_cube_holds_empirical_stub_and_analytic_check(
+        self, two_angle_dir, s2n_config
     ):
-
-        read_dir = tmp_path / "hdf5"
-        read_dir.mkdir()
-
-        for qe in (0.60, 0.70):
-            _write_angle_hdf5(
-                read_dir / format_angle_qe_hdf5_name(0.0, qe),
-                angle_deg=0.0,
-                qe=qe,
-                planet_chopped=[1.0],
-                planet_out3=[1.0],
-            )
-
-        cube = build_s2n_cube_from_hdf5(str(read_dir), s2n_config)
+        cube = build_s2n_cube_from_hdf5(str(two_angle_dir), s2n_config)
         assert list(cube.qe) == [0.7]
-        assert cube.snr.shape[2] == 1
+        assert cube.snr.shape == (2, 1, 1)
+        assert np.all(np.isnan(cube.snr))
+        expected = np.sqrt([(4 + 9) / 5.0, (1 + 4) / 5.0])
+        assert np.allclose(cube.snr_analytic[:, 0, 0], expected)
+        assert cube.snr_tot_analytic[0, 0] == pytest.approx(
+            np.sqrt(np.sum(expected**2))
+        )
+        assert np.allclose(cube.wavel_bin_edges, [10.0, 11.0, 12.0])
+
+    def test_one_slice_per_dc_value(self, tmp_path, s2n_config):
+        read_dir = tmp_path / "hdf5"
+        read_dir.mkdir()
+        _write_angle_hdf5(
+            read_dir / format_angle_qe_hdf5_name(0.0, 0.70),
+            angle_deg=0.0,
+            dc_rates=(0.0, 0.1),
+            planet3=[2.0],
+            planet4=[0.0],
+        )
+        cube = build_s2n_cube_from_hdf5(str(read_dir), s2n_config)
+        assert np.allclose(cube.dark_current, [0.0, 0.1])
+        assert cube.snr_analytic.shape == (1, 2, 1)
+
+    @pytest.mark.usefixtures("patch_plotting")
+    def test_calculate_prints_totals_and_saves_cube(
+        self, two_angle_dir, s2n_config, tmp_path, capsys
+    ):
+        save_dir = tmp_path / "snr"
+        save_dir.mkdir()
+        cube = calculate_s2n_post_rotation(
+            str(two_angle_dir), config=s2n_config, save_cube_path_stem=str(save_dir)
+        )
+        out = capsys.readouterr().out
+        match = re.search(
+            r"SNR_tot for dc_00\.000_qe_0\.70: nan \(analytic check ([0-9.]+)\)", out
+        )
+        assert match is not None
+        assert float(match.group(1)) == pytest.approx(cube.snr_tot_analytic[0, 0])
+        restored = read_s2n_cube_hdf5(save_dir / "qe_0.70_s2n_cube.hdf5")
+        assert np.allclose(restored.snr_analytic, cube.snr_analytic)
 
 
 def _make_sample_s2n_cube(read_dir: str = "/tmp/hdf5_in") -> S2NCube:

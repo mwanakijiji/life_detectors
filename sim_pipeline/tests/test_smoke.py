@@ -18,10 +18,12 @@ from modules.utils.helpers.config_ops import (
     smoke_test_enabled,
     smoke_test_limits,
 )
+from modules.core.calculator.s2n_cube import read_s2n_cube_hdf5
 from modules.utils.helpers.output_dirs import (
     COUNTS_TIME,
     INTERMEDIATE,
     OUTPUT_SUBDIRS,
+    SNR,
 )
 
 MAIN_CONFIG = Path(__file__).resolve().parents[1] / "config" / "main_config.ini"
@@ -132,7 +134,7 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path):
         pytest.skip(f"model planet spectrum not found: {model_file}")
     cfg["system_options"]["systems_2_look_at"] = "read_in_one_planet_spectrum"
     cfg["tasks"]["generate_sims"] = "True"
-    cfg["tasks"]["calculate_s2n_post_rotation"] = "False"
+    cfg["tasks"]["calculate_s2n_post_rotation"] = "True"
     config_path = tmp_path / "main_config.ini"
     with open(config_path, "w", encoding="utf-8") as f:
         cfg.write(f)
@@ -170,6 +172,23 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path):
         len(list(intermediate.glob("perfect_astro_sig_readout_angle_*.fits")))
         == n_angles
     )
-    # one true readout per angle and channel
-    assert len(list(intermediate.glob("true_readout_angle_*_CH*.fits"))) == 4 * n_angles
+    # one true readout per angle and channel, with the noise draws
+    true_readouts = sorted(intermediate.glob("true_readout_angle_*_CH*.fits"))
+    assert len(true_readouts) == 4 * n_angles
+    with fits.open(true_readouts[0]) as hdul:
+        assert hdul[0].header["NOISY"] is True
+    # alongside: the true readout + each detector effect's 2D map
+    effect_maps = sorted(intermediate.glob("true_readout_effects_angle_*_CH*.fits"))
+    assert len(effect_maps) == 4 * n_angles
+    with fits.open(effect_maps[0]) as hdul, fits.open(true_readouts[0]) as true_hdul:
+        header = hdul[0].header
+        assert [header[f"SLICE{i}"] for i in range(header["NSLICE"])] == [
+            "true_readout", "dark_current", "shot_noise", "read_noise"
+        ]
+        np.testing.assert_array_equal(hdul[0].data[0], true_hdul[0].data)
+    # S/N cube: the empirical S/N (a stub, NaN for now) and the analytic check
+    s2n_cube = read_s2n_cube_hdf5(out_dir / OUTPUT_SUBDIRS[SNR] / "qe_0.60_s2n_cube.hdf5")
+    assert np.all(np.isnan(s2n_cube.snr))
+    assert np.isfinite(s2n_cube.snr_tot_analytic[0, 0])
+    assert s2n_cube.snr_tot_analytic[0, 0] > 0
     assert elapsed_s < 120, f"smoke run took {elapsed_s:.0f} s"

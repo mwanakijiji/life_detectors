@@ -8,7 +8,7 @@ import pickle
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Literal, Union
+from typing import Dict, List, Literal, Optional, Union
 
 import h5py
 import numpy as np
@@ -21,7 +21,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class S2NCube:
-    """S/N on a (wavelength, dark current, QE) grid plus plot metadata."""
+    """S/N on a (wavelength, dark current, QE) grid plus plot metadata.
+
+    snr / snr_tot: the empirical S/N, measured from the noisy chopped time series
+    (the final data product). snr_analytic / snr_tot_analytic: the analytic
+    matched-filter S/N of the same readouts, a check (None in cubes made before it
+    existed).
+    """
 
     snr: np.ndarray
     wavelength: np.ndarray
@@ -39,6 +45,8 @@ class S2NCube:
     t_int_frame: float
     n_int_total: float
     config: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    snr_analytic: Optional[np.ndarray] = None
+    snr_tot_analytic: Optional[np.ndarray] = None
 
 
 def _config_to_dict(config: ConfigLike) -> Dict[str, Dict[str, str]]:
@@ -89,6 +97,14 @@ def save_s2n_cube(
         with h5py.File(hdf5_path, "w") as handle:
             handle.create_dataset("snr", data=cube.snr, compression="gzip")
             handle.create_dataset("snr_tot", data=cube.snr_tot, compression="gzip")
+            if cube.snr_analytic is not None:
+                handle.create_dataset(
+                    "snr_analytic", data=cube.snr_analytic, compression="gzip"
+                )
+            if cube.snr_tot_analytic is not None:
+                handle.create_dataset(
+                    "snr_tot_analytic", data=cube.snr_tot_analytic, compression="gzip"
+                )
             handle.create_dataset("wavelength", data=cube.wavelength)
             handle.create_dataset("wavel_bin_width", data=cube.wavel_bin_width)
             handle.create_dataset("wavel_bin_edges", data=cube.wavel_bin_edges)
@@ -167,6 +183,14 @@ def read_s2n_cube_hdf5(path: Union[str, Path]) -> S2NCube:
             t_int_frame=float(meta.attrs["t_int_frame"]),
             n_int_total=float(meta.attrs["n_int_total"]),
             config=config,
+            snr_analytic=(
+                np.array(handle["snr_analytic"]) if "snr_analytic" in handle else None
+            ),
+            snr_tot_analytic=(
+                np.array(handle["snr_tot_analytic"])
+                if "snr_tot_analytic" in handle
+                else None
+            ),
         )
 
 
@@ -208,6 +232,17 @@ def merge_s2n_cubes(cubes: Sequence[S2NCube]) -> S2NCube:
         raise ValueError(f"Duplicate QE values when merging cubes: {qe}")
 
     order = np.argsort(qe, kind="mergesort")
+    have_analytic = all(c.snr_analytic is not None for c in cubes)
+    snr_analytic = (
+        np.concatenate([c.snr_analytic for c in cubes], axis=2)[:, :, order]
+        if have_analytic
+        else None
+    )
+    snr_tot_analytic = (
+        np.concatenate([c.snr_tot_analytic for c in cubes], axis=1)[:, order]
+        if have_analytic and all(c.snr_tot_analytic is not None for c in cubes)
+        else None
+    )
     return S2NCube(
         snr=snr[:, :, order],
         wavelength=ref.wavelength,
@@ -225,6 +260,8 @@ def merge_s2n_cubes(cubes: Sequence[S2NCube]) -> S2NCube:
         t_int_frame=ref.t_int_frame,
         n_int_total=ref.n_int_total,
         config=ref.config,
+        snr_analytic=snr_analytic,
+        snr_tot_analytic=snr_tot_analytic,
     )
 
 
