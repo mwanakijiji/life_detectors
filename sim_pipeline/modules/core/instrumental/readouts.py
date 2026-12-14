@@ -14,7 +14,7 @@ from scipy.special import ndtr
 
 from ...pipeline_registry import pipeline_stage
 from .channels import FITS_CHANNEL_NAMES
-from .detector import DARK_CURRENT_KEY, SYSTEMATICS_KEY
+from .detector import SYSTEMATICS_KEY
 from .sharp_birchall import SharpBirchallExtractor, floor_variance
 from .wavel_solution import WavelSolution, column_wavelengths
 
@@ -74,18 +74,16 @@ def read_dc_rates_from_header(header: fits.Header) -> np.ndarray | None:
 
 def _readout_cube_adu(output_channel: OutputChannel) -> tuple[list[str], np.ndarray]:
     """Stack a channel's per-component expectation frames into
-    (n_dc, n_components, n_readouts, ny, nx) ADU. The components are each source,
-    the systematics and the expected dark charge.
+    (n_dc, n_components, n_readouts, ny, nx) ADU. The components are each source
+    and the systematics (which include the expected dark charge).
     """
     frames_by_dc = _frames_by_dc(output_channel)
     gain_e_per_adu = output_channel.detector.gain.to_value(u.electron / u.adu)
-    components = list(frames_by_dc[0][0].source_e) + [SYSTEMATICS_KEY, DARK_CURRENT_KEY]
+    components = list(frames_by_dc[0][0].source_e) + [SYSTEMATICS_KEY]
 
     def component_e(frames, comp):
         if comp == SYSTEMATICS_KEY:
             return frames.systematics_e
-        if comp == DARK_CURRENT_KEY:
-            return frames.dark_e
         return frames.source_e[comp]
 
     cube = np.stack(
@@ -136,8 +134,8 @@ def write_detector_readouts(
 
     Each channel HDU (EXTNAME = CH1BR, CH2BR, CH3DK or CH4DK) holds a cube
     (n_dc, n_components, n_readouts, ny, nx) in ADU: one slice per [detector]
-    dark-current value (header NDC, DC0, DC1, ...), and the components each source,
-    the detector systematics and the expected dark charge (COMP0, COMP1, ...). The
+    dark-current value (header NDC, DC0, DC1, ...), and the components each source
+    and the detector systematics, dark charge included (COMP0, COMP1, ...). The
     noise draws are not in these frames (see write_true_readouts).
 
     With ``cutout=True`` only the bounding box of the spectral trace is written,
@@ -416,14 +414,14 @@ def _weight_variance_adu2(
     recorded frame itself (as a pipeline on real data would): Poisson variance of
     the recorded charge (negative values count as zero) plus the detector's read
     noise. A frame with no variance at all (e.g. noiseless and empty) gets uniform
-    weights.
+    weights. Bad (NaN) pixels stay NaN, so the extraction masks them out.
     """
     variance = (
         np.clip(recorded_adu, 0.0, None) / gain_e_per_adu
         + (read_noise_e / gain_e_per_adu) ** 2
     )
     if not np.any(np.isfinite(variance) & (variance > 0)):
-        return np.ones_like(variance, dtype=float)
+        return np.where(np.isfinite(variance), 1.0, np.nan)
     return variance
 
 
@@ -582,13 +580,22 @@ def _linear_weights(extractor: SharpBirchallExtractor) -> np.ndarray:
     """
     (ny, nx) weights w of a single-trace Sharp & Birchall extraction, flux_k =
     sum_j w_jk D_jk: w = (P / V) / sum_j (P^2 / V), with P the profile and V the
-    (floored) weight variance. Columns where the solve has no weight get 0.
+    (floored) weight variance. Masked (bad) pixels get weight 0; columns with no
+    good pixel on the profile are all NaN.
     """
     phi = extractor.phi[0]
     c = extractor.c_matrix[0, 0]
     with np.errstate(invalid="ignore", divide="ignore"):
         weights = phi * extractor.S_inv_squared / c[np.newaxis, :]
-    return np.where(np.isfinite(weights), weights, 0.0)
+    weights = np.where(np.isfinite(weights), weights, 0.0)
+    weights[:, extractor.masked_out[0]] = np.nan
+    return weights
+
+
+def _nansum_or_nan(values: np.ndarray, axis: int) -> np.ndarray:
+    """Sum ignoring NaNs; NaN where every value along the axis is NaN."""
+    total = np.nansum(values, axis=axis)
+    return np.where(np.all(np.isnan(values), axis=axis), np.nan, total)
 
 
 def _extract_one_dc(
@@ -650,14 +657,25 @@ def _extract_one_dc(
             frames = np.concatenate(
                 [components_adu[:, r], recorded_adu[r][None], expected_adu[r][None]]
             )
-            sums = frames[:, in_box, :].sum(axis=-2)[:, on_trace]
+            # bad (NaN) pixels are left out of the sums, not filled; a column with
+            # no good pixel in the box is NaN. (A box sum does not correct for the
+            # missing pixels: such columns are biased low.)
+            sums = _nansum_or_nan(frames[:, in_box, :], axis=-2)[:, on_trace]
             flux_comp[:, r] = sums[:n_comp]
             flux_rec[r], flux_exp[r] = sums[n_comp], sums[n_comp + 1]
-            error[r] = np.sqrt(weight_var[in_box].sum(axis=0)[on_trace])
-            error_analytic[r] = np.sqrt(model_var[in_box].sum(axis=0)[on_trace])
+            good = np.isfinite(recorded_adu[r][in_box])
+            error[r] = np.sqrt(
+                _nansum_or_nan(np.where(good, weight_var[in_box], np.nan), axis=0)
+            )[on_trace]
+            error_analytic[r] = np.sqrt(
+                _nansum_or_nan(np.where(good, model_var[in_box], np.nan), axis=0)
+            )[on_trace]
             continue
         extractor = SharpBirchallExtractor(
-            profile[np.newaxis], floor_variance(weight_var), weight_read_noise_e / gain
+            profile[np.newaxis],
+            floor_variance(weight_var),
+            weight_read_noise_e / gain,
+            min_good_profile_fraction=settings["min_good_profile_fraction"],
         )
         frames = np.concatenate(
             [components_adu[:, r], recorded_adu[r][None], expected_adu[r][None]]
@@ -670,9 +688,9 @@ def _extract_one_dc(
         error[r] = np.sqrt(col_var[0, on_trace])
         vark[r] = col_vark[0, on_trace]
         weights = _linear_weights(extractor)
-        error_analytic[r] = np.sqrt(
-            np.sum(weights**2 * model_var, axis=0)[on_trace]
-        )
+        # masked pixels (weight 0) are left out; fully masked columns stay NaN
+        contrib = np.where(weights == 0, 0.0, weights**2 * model_var)
+        error_analytic[r] = np.sqrt(np.sum(contrib, axis=0)[on_trace])
     return {
         "flux_components": flux_comp,
         "flux_recorded": flux_rec,
@@ -694,17 +712,19 @@ def _check_noise_against_analytic(
     the analytic error (rms of the normalized residuals: ~1 if they agree), or warn
     if a noiseless readout's spectrum differs from its expectation."""
     residual = flux_recorded - flux_expected
+    if not np.any(np.isfinite(residual)):
+        return
     if not noisy:
-        scale = max(float(np.max(np.abs(flux_expected))), 1e-30)
-        if np.max(np.abs(residual)) > 1e-9 * scale:
+        scale = max(float(np.nanmax(np.abs(flux_expected))), 1e-30)
+        if np.nanmax(np.abs(residual)) > 1e-9 * scale:
             logger.warning(
                 "%s: spectrum extracted from the (noiseless) true readout differs from "
                 "the sum of the per-source spectra by up to %.3g ADU",
                 channel_name,
-                float(np.max(np.abs(residual))),
+                float(np.nanmax(np.abs(residual))),
             )
         return
-    good = error_analytic > 0
+    good = np.isfinite(residual) & (error_analytic > 0)
     if not np.any(good):
         return
     rms = float(np.sqrt(np.mean((residual[good] / error_analytic[good]) ** 2)))
@@ -728,6 +748,7 @@ def extract_spectra_from_readouts(
     profile_sigma_y: float,
     box_half_height: float = 1.0,
     method: str = "sharp_birchall",
+    min_good_profile_fraction: float = 0.0,
     t_frame: u.Quantity | None = None,
     dc_rates: Sequence[float] | np.ndarray | None = None,
     true_readout_files: Dict[str, str] | None = None,
@@ -755,6 +776,10 @@ def extract_spectra_from_readouts(
                           frame; 1-sigma errors (diag C^-1) and the Eqn 19 vark.
         "box_sum"         sum of the rows within box_half_height of the profile
                           centre, per column.
+
+    Bad (NaN) pixels are left out, never filled. min_good_profile_fraction (Sharp &
+    Birchall only): a column whose good pixels carry less than this fraction of its
+    profile is NaN instead of being fit from the profile's wings.
 
     noise_model: {"shot_noise": bool, "read_noise_e": float}, the noise actually
         drawn (for the analytic error); default shot noise and the detector's
@@ -827,6 +852,7 @@ def extract_spectra_from_readouts(
                 box_half_height=box_half_height,
                 method=method,
                 noise_model=noise_model,
+                min_good_profile_fraction=min_good_profile_fraction,
             )
 
             # the recorded frames (true readout), else the expected total
@@ -918,6 +944,7 @@ def _extraction_settings(
     box_half_height: float,
     method: str,
     noise_model: dict | None,
+    min_good_profile_fraction: float = 0.0,
 ) -> dict:
     """Settings of _extract_channel: the profile/method parameters, the read noise
     the weights assume (the detector's first [detector] read_noise value) and the
@@ -932,6 +959,7 @@ def _extraction_settings(
         "profile_sigma_y": profile_sigma_y,
         "box_half_height": box_half_height,
         "method": method,
+        "min_good_profile_fraction": float(min_good_profile_fraction),
         "weight_read_noise_e": weight_read_noise_e,
         "noise_model": {
             "shot_noise": bool(noise_model.get("shot_noise", True)),

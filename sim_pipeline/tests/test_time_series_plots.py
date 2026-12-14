@@ -42,9 +42,8 @@ def cube_files(tmp_path, make_output_channels, make_column_solution):
             name: {
                 "star": np.full((2, N_READ, N_BINS), 10.0 * (i_ch + 1) + i_angle)
                 * u.adu,
-                "instrum_systematics": np.zeros((2, N_READ, N_BINS)) * u.adu,
-                # the dark charge, extracted from its own frame (grows with DC)
-                "dark_current": np.stack(
+                # the systematics: the dark charge (grows with DC)
+                "instrum_systematics": np.stack(
                     [np.full((N_READ, N_BINS), 5.0 * dc) for dc in (0.0, 0.5)]
                 )
                 * u.adu,
@@ -74,7 +73,6 @@ def test_read_extracted_cube(cube_files):
     assert set(cube["components_adu"]) == {
         "star",
         "instrum_systematics",
-        "dark_current",
     }
     assert cube["gain"] == GAIN
     assert cube["t_frame_s"] == 10.0
@@ -138,8 +136,8 @@ def test_plot_writes_png(cube_files, tmp_path, x_axis):
 
 def test_plot_for_cubes_writes_total_per_dc_and_components_once(cube_files):
     written = time_series.plot_counts_vs_time_for_cubes(cube_files, x_axis="frame")
-    # first DC: total + 3 components; second DC: total only
-    assert len(written) == 1 + 3 + 1
+    # first DC: total + 2 components; second DC: total only
+    assert len(written) == 1 + 2 + 1
     for path in written:
         assert os.path.exists(path)
     assert sum(p.endswith("_total.png") for p in written) == 2
@@ -172,7 +170,7 @@ def test_products_without_plot_write_fits_only(cube_files):
     written = time_series.counts_vs_time_products_for_cubes(
         cube_files, x_axis="angle", plot=False
     )
-    assert len(written) == 1 + 3 + 1
+    assert len(written) == 1 + 2 + 1
     assert all(p.endswith(".fits") and os.path.exists(p) for p in written)
 
 

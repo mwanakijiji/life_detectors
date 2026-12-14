@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
 from matplotlib.colors import LogNorm
-from matplotlib.ticker import NullFormatter
+from matplotlib.ticker import MaxNLocator, NullFormatter
 
 from ..utils.helpers.formatting import format_astro_source_label, format_plot_title
 from ..utils.helpers.output_dirs import run_id_from_path
@@ -48,6 +48,25 @@ def _x_edges_and_label(cube: dict, x_axis: str) -> tuple[np.ndarray, str]:
         starts = cube["angle_deg"] + cube["readout_index"] * per_read
         return np.append(starts, starts[-1] + per_read), "Rotation angle (deg)"
     raise ValueError(f"x_axis must be one of {X_AXIS_CHOICES}; got {x_axis!r}")
+
+
+def _elapsed_time_edges(cube: dict) -> tuple[np.ndarray, float, str]:
+    """
+    Edges (n_readouts_total + 1,) of the readouts in total elapsed time, in a unit
+    that suits the run length (s, min or h; frames back to back), with the unit's
+    length in s and the axis label.
+    """
+    n_total = cube["angle_deg"].size
+    t_frame_s = float(cube["t_frame_s"])
+    t_total_s = n_total * t_frame_s
+    if t_total_s >= 2 * 3600.0:
+        unit_s, unit = 3600.0, "h"
+    elif t_total_s >= 2 * 60.0:
+        unit_s, unit = 60.0, "min"
+    else:
+        unit_s, unit = 1.0, "s"
+    edges = np.arange(n_total + 1) * t_frame_s / unit_s
+    return edges, unit_s, f"Total time elapsed ({unit}; frames back to back)"
 
 
 def _color_limits(data: np.ndarray, symmetric: bool) -> tuple[float, float]:
@@ -164,14 +183,16 @@ def plot_counts_vs_time(
     """
     One panel per detector channel plus one for the chopped signal (CH3DK - CH4DK):
     color = extracted counts (e-, ADU x gain), y = wavelength (um, log scale, short
-    wavelengths at the top), x = frame number, time or rotation angle.
+    wavelengths at the top), x = total elapsed time with the frame number along the
+    top (x_axis "frame" or "time"), or the rotation angle (x_axis "angle").
 
     Args:
         cube: output of extracted_cube.read_extracted_cube
         out_path: .png path
         component: a component name from the cube (e.g. a source name), or None for
             the total (all components incl. dark current)
-        x_axis: "frame", "time" or "angle"
+        x_axis: "frame" or "time" (both: elapsed time below, frame number on top),
+            or "angle"
         config: for the plot-title context (optional)
 
     Channels use a log color scale (at most LOG_COLOR_DECADES below the peak; values
@@ -188,7 +209,12 @@ def plot_counts_vs_time(
     cube = _crop_wavelengths(cube, wavel_min, wavel_max)
     comp_label, panels, chop_note = _panels(cube, component)
 
-    x_edges, x_label = _x_edges_and_label(cube, x_axis)
+    # "frame" and "time": elapsed time along the bottom, frame number along the top
+    frame_axis_on_top = x_axis in ("frame", "time") and float(cube["t_frame_s"]) > 0
+    if frame_axis_on_top:
+        x_edges, unit_s, x_label = _elapsed_time_edges(cube)
+    else:
+        x_edges, x_label = _x_edges_and_label(cube, x_axis)
     y_edges = np.append(cube["wavel_lo"], cube["wavel_hi"][-1])
     # the axis spans the requested range (clipped to the data's wavelengths)
     y_lo = max(wavel_min, float(y_edges.min()))
@@ -260,9 +286,22 @@ def plot_counts_vs_time(
                 bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "0.5"},
             )
     axes[-1, 0].set_xlabel(x_label)
+    if frame_axis_on_top:
+        # frame i spans [i, i + 1) t_frame: its number sits at the frame's centre
+        frames_per_unit = unit_s / float(cube["t_frame_s"])
+        top = axes[0, 0].secondary_xaxis(
+            "top",
+            functions=(
+                lambda t: t * frames_per_unit - 0.5,
+                lambda f: (f + 0.5) / frames_per_unit,
+            ),
+        )
+        top.xaxis.set_major_locator(MaxNLocator(integer=True))
+        top.set_xlabel("Frame number")
 
+    x_name = "time" if frame_axis_on_top else x_axis
     base_title = (
-        f"Extracted counts vs. wavelength and {x_axis}: {comp_label}; "
+        f"Extracted counts vs. wavelength and {x_name}: {comp_label}; "
         f"QE = {cube['qe']:.2f}, DC = {cube['dc']:g} e-/pix/s, "
         f"{cube['extraction_method']}\n{_provenance_line(cube)}"
     )

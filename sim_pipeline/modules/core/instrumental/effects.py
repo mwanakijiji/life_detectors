@@ -7,23 +7,24 @@ on by its own boolean in [detector_systematics] (e.g. ``shot_noise = True``) and
 runs at a fixed place in the signal chain, set by its ``order``:
 
     order  effect               kind
-       10  aging_pixels         multiplicative (response)            charge generation
-       20  dark_current         additive (expected dark charge)      (expectations)
-       30  hot_pixels           additive map
+       10  multiplicative_stateful_aging_pixels         multiplicative (response)            charge generation
+       20  additive_stateless_dark_current  additive (dark charge)  (expectations)
+       30  additive_stateless_hot_piels           additive map
        40  persistence          additive, stateful
        50  shot_noise           Poisson draw of all the charge       -> realization
        60  cosmic_rays          additive map (deposited charge)
-       70  transfer_function    redistributes charge (IPC)
+       70  ipc_transfer    redistributes charge (IPC)
        80  gain_variability     multiplicative
        90  bias                 additive map                         readout
       100  read_pattern         additive map
       110  one_over_f           additive
-      120  read_noise           Gaussian draw, zero mean
+      120  read_noise_white           Gaussian draw, zero mean
+      130  multiplicative_stateless_bad_pixels  multiplicative (NaN mask)
 
 The frames carry the noiseless expectation of each component (``source_e``,
-``systematics_e``, ``dark_e``; per-source frames for checking) and, once a stochastic
-effect has run, one realized frame ``measured_e``: what the detector records. Effects
-after the realization update both (additive charge goes into ``systematics_e`` and
+per source, for checking; ``systematics_e``, which includes the dark charge) and,
+once a stochastic effect has run, one realized frame ``measured_e``: what the
+detector records. Effects after the realization update both (additive charge goes into ``systematics_e`` and
 ``measured_e``; multiplicative factors scale every array).
 
 Writing a new effect (see dev_notebooks/systematics_stubs/ for worked stubs):
@@ -31,7 +32,7 @@ Writing a new effect (see dev_notebooks/systematics_stubs/ for worked stubs):
     @register_effect("my_effect")
     class MyEffect(AdditiveEffect):          # or MultiplicativeEffect
         order = 85                           # where it runs in the chain (above)
-        history_length = 0                   # > 0: remember previous readouts
+        illum_history_length = 0                   # > 0: remember previous readouts
         def additive_e(self, frames, readout_index):   # (factor() if multiplicative)
             return ...                       # scalar or (ny, nx) e-/pix
 
@@ -61,7 +62,7 @@ SYSTEMATICS_SECTION = "detector_systematics"
 # [detector_systematics] keys that are not effect on/off flags
 _NON_FLAG_KEYS = ("seed", "reset_each_angle")
 # effects that draw random numbers for the readout noise (for the log)
-NOISE_EFFECT_NAMES = ("shot_noise", "read_noise")
+NOISE_EFFECT_NAMES = ("shot_noise", "read_noise_white")
 
 _TRUE_STRINGS = ("true", "1", "yes", "on")
 _FALSE_STRINGS = ("false", "0", "no", "off", "")
@@ -127,19 +128,19 @@ def seed_from_config(config: ConfigLike) -> int | None:
     return int(raw)
 
 
-def read_noise_values_e(config: ConfigLike) -> np.ndarray:
-    """[detector] read_noise (e- rms per pixel per readout) as an array."""
-    raw = _config_get(config, "detector", "read_noise", "0")
+def read_noise_white_values_e(config: ConfigLike) -> np.ndarray:
+    """[detector] read_noise_white (e- rms per pixel per readout) as an array."""
+    raw = _config_get(config, "detector", "read_noise_white", "0")
     return np.atleast_1d(np.fromstring(str(raw), sep=","))
 
 
-def read_noise_e_from_config(config: ConfigLike) -> float:
-    """The read noise (e- rms) the read_noise effect draws with: the first [detector]
-    read_noise value (a warning is logged if several are given)."""
-    values = read_noise_values_e(config)
+def read_noise_white_e_from_config(config: ConfigLike) -> float:
+    """The read noise (e- rms) the read_noise_white effect draws with: the first [detector]
+    read_noise_white value (a warning is logged if several are given)."""
+    values = read_noise_white_values_e(config)
     if values.size > 1:
         logger.warning(
-            "Several [detector] read_noise values configured (%s); the read noise "
+            "Several [detector] read_noise_white values configured (%s); the read noise "
             "is drawn with the first, %s e-",
             values,
             values[0],
@@ -155,13 +156,13 @@ class DetectorFrames:
 
     Expectations (noiseless; each component kept apart, for checking):
         source_e       {source: array} per-source illumination
-        systematics_e  non-astrophysical charge and offsets (hot pixels, bias, ...)
-        dark_e         expected dark charge (dark_current effect)
+        systematics_e  non-astrophysical charge and offsets (dark charge, hot
+                       pixels, bias, ...)
         total_e        their sum (property)
 
     Realization:
         measured_e     the frame the detector records, once a stochastic effect
-                       (shot_noise, read_noise) has run; None before (and in a run
+                       (shot_noise, read_noise_white) has run; None before (and in a run
                        without noise). ``recorded_e`` is measured_e if set, else
                        total_e.
     """
@@ -174,7 +175,6 @@ class DetectorFrames:
     angle_index: int = 0  # index of the observing angle
     readout_index: int = 0  # index of this readout within the angle
     wavel_um: np.ndarray | None = None  # (ny, nx) pixel wavelength, NaN off-trace
-    dark_e: np.ndarray | None = None  # expected dark charge (ny, nx); None -> zeros
     measured_e: np.ndarray | None = None  # realized (noisy) frame, or None
     dc_index: int = 0  # index of the [detector] dark-current value of these frames
     dc_rate_e_pix_s: float = 0.0  # that dark-current value (e-/pix/s)
@@ -184,15 +184,11 @@ class DetectorFrames:
     effect_maps: Dict[str, np.ndarray] = field(default_factory=dict)
     effect_kinds: Dict[str, str] = field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        if self.dark_e is None:
-            self.dark_e = np.zeros(np.shape(self.systematics_e), dtype=float)
-
     @property
     def total_e(self) -> np.ndarray:
-        """Expected total charge per pixel: systematics, dark charge and every
-        source (noiseless)."""
-        return self.systematics_e + self.dark_e + sum(self.source_e.values())
+        """Expected total charge per pixel: systematics (incl. dark charge) and
+        every source (noiseless)."""
+        return self.systematics_e + sum(self.source_e.values())
 
     @property
     def recorded_e(self) -> np.ndarray:
@@ -223,7 +219,7 @@ class DetectorEffect:
     effect without one cannot be switched on.
 
     State:
-      - ``history_length`` > 0 (None: unbounded) keeps, per channel and dark-current
+      - ``illum_history_length`` > 0 (None: unbounded) keeps, per channel and dark-current
         value, the previous readouts' ``total_e`` as each frame looked when it
         reached this effect; read it with ``self.history(frames)``
       - ``begin_angle(angle_index)`` is called by the pipeline at the start of each
@@ -238,7 +234,7 @@ class DetectorEffect:
     # "additive" (adds charge / offsets / noise draws) or "multiplicative" (scales
     # the charge); what the effect-map FITS files record for it
     kind: str = "additive"
-    history_length: int | None = 0
+    illum_history_length: int | None = 0
 
     def __init__(self, config: ConfigLike) -> None:
         self.config = config
@@ -293,11 +289,11 @@ class DetectorEffect:
         return list(self._history.get(self.state_key(frames), ()))
 
     def _remember(self, total_e: np.ndarray, frames: DetectorFrames) -> None:
-        if self.history_length == 0:
+        if self.illum_history_length == 0:
             return
         key = self.state_key(frames)
         if key not in self._history:
-            self._history[key] = deque(maxlen=self.history_length)
+            self._history[key] = deque(maxlen=self.illum_history_length)
         self._history[key].append(np.array(total_e, copy=True))
 
 
@@ -312,7 +308,7 @@ class AdditiveEffect(DetectorEffect):
         raise NotImplementedError
 
     def apply(self, frames: DetectorFrames, readout_index: int) -> None:
-        total_in_e = frames.total_e if self.history_length != 0 else None
+        total_in_e = frames.total_e if self.illum_history_length != 0 else None
         added = self.additive_e(frames, readout_index)
         frames.systematics_e = frames.systematics_e + added
         if frames.measured_e is not None:
@@ -323,7 +319,7 @@ class AdditiveEffect(DetectorEffect):
 
 class MultiplicativeEffect(DetectorEffect):
     """Scales the charge: write ``factor`` (scalar or (ny, nx), dimensionless); every
-    array in ``source_e``, ``systematics_e``, ``dark_e`` and ``measured_e`` is
+    array in ``source_e``, ``systematics_e`` and ``measured_e`` is
     multiplied by it."""
 
     kind = "multiplicative"
@@ -332,7 +328,7 @@ class MultiplicativeEffect(DetectorEffect):
         raise NotImplementedError
 
     def apply(self, frames: DetectorFrames, readout_index: int) -> None:
-        total_in_e = frames.total_e if self.history_length != 0 else None
+        total_in_e = frames.total_e if self.illum_history_length != 0 else None
         scale = self.factor(frames, readout_index)
         frames.effect_maps[self.name] = np.broadcast_to(
             np.asarray(scale, dtype=float), np.shape(frames.systematics_e)
@@ -340,7 +336,6 @@ class MultiplicativeEffect(DetectorEffect):
         for source_name in frames.source_e:
             frames.source_e[source_name] = frames.source_e[source_name] * scale
         frames.systematics_e = frames.systematics_e * scale
-        frames.dark_e = frames.dark_e * scale
         if frames.measured_e is not None:
             frames.measured_e = frames.measured_e * scale
         if total_in_e is not None:
@@ -397,7 +392,7 @@ class AdditiveMapEffect(AdditiveEffect):
 # --- charge generation (expectations) ---------------------------------------------
 
 
-@register_effect("aging_pixels")
+@register_effect("multiplicative_stateful_aging_pixels")
 class AgingPixelsEffect(MultiplicativeEffect):
     """Multiplicative: will scale the charge pixel by pixel. Placeholder: factor 1."""
 
@@ -407,31 +402,29 @@ class AgingPixelsEffect(MultiplicativeEffect):
         return 1.0
 
 
-@register_effect("dark_current")
-class DarkCurrentEffect(DetectorEffect):
+@register_effect("additive_stateless_dark_current")
+class AdditiveStatelessDarkCurrent(AdditiveEffect):
     """
-    Expected dark charge: frames.dc_rate_e_pix_s * frames.t_frame_s in every pixel,
-    added to ``dark_e`` (the dark-current value is one of [detector] dark_current,
-    set on the frames by the stage). Its Poisson noise comes from shot_noise.
+    Dark charge: frames.dc_rate_e_pix_s * frames.t_frame_s e-/pix in every pixel,
+    added to ``systematics_e`` (the dark-current value is one of [detector]
+    dark_current, set on the frames by the stage). Its Poisson noise comes from
+    shot_noise.
     """
 
     order = 20
 
-    def apply(self, frames: DetectorFrames, readout_index: int) -> None:
-        dark = float(frames.dc_rate_e_pix_s) * float(frames.t_frame_s)
-        frames.dark_e = frames.dark_e + dark
-        if frames.measured_e is not None:
-            frames.measured_e = frames.measured_e + dark
+    def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
+        return float(frames.dc_rate_e_pix_s) * float(frames.t_frame_s)
 
 
-@register_effect("hot_pixels")
+@register_effect("additive_stateless_hot_piels")
 class HotPixelsEffect(AdditiveMapEffect):
     """Hot pixels: static additive map from
-    [detector_systematics] hot_pixels_2d_file.
+    [detector_systematics] additive_stateless_hot_piels_2d_file.
     """
 
     order = 30
-    file_key = "hot_pixels_2d_file"
+    file_key = "additive_stateless_hot_piels_2d_file"
 
 
 @register_effect("persistence")
@@ -441,7 +434,7 @@ class PersistenceEffect(AdditiveEffect):
     """
 
     order = 40
-    history_length = 1
+    illum_history_length = 1
 
     def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
         return 0.0
@@ -454,7 +447,7 @@ class PersistenceEffect(AdditiveEffect):
 class ShotNoiseEffect(DetectorEffect):
     """
     Shot noise: the recorded charge is a Poisson draw of the expected charge in each
-    pixel (every source, the systematics charge so far and the dark charge;
+    pixel (every source and the systematics charge so far, dark charge included;
     negative expectations count as zero). Sets ``measured_e``; the per-component
     expectations are left as they are.
     """
@@ -474,7 +467,7 @@ class CosmicRaysEffect(AdditiveMapEffect):
     file_key = "cosmic_rays_2d_file"
 
 
-@register_effect("transfer_function")
+@register_effect("ipc_transfer")
 class TransferFunctionEffect(DetectorEffect):
     """
     Light-dependent: will redistribute the charge (e.g. IPC).
@@ -512,10 +505,10 @@ class BiasEffect(AdditiveMapEffect):
 
 @register_effect("read_pattern")
 class ReadPatternEffect(AdditiveMapEffect):
-    """Read pattern: additive map from [detector_systematics] read_noise_2d_file."""
+    """Read pattern: additive map from [detector_systematics] _pattern_2d_file."""
 
     order = 100
-    file_key = "read_noise_2d_file"
+    file_key = "_pattern_2d_file"
 
 
 @register_effect("one_over_f")
@@ -530,10 +523,10 @@ class OneOverFNoiseEffect(AdditiveEffect):
         return 0.0
 
 
-@register_effect("read_noise")
+@register_effect("read_noise_white")
 class ReadNoiseEffect(DetectorEffect):
     """
-    Read noise: a zero-mean Gaussian draw, sigma = [detector] read_noise (e- rms,
+    Read noise: a zero-mean Gaussian draw, sigma = [detector] read_noise_white (e- rms,
     the first value if several), independently in every pixel of every readout,
     added to the realized frame (``measured_e``).
     """
@@ -542,14 +535,50 @@ class ReadNoiseEffect(DetectorEffect):
 
     def __init__(self, config: ConfigLike) -> None:
         super().__init__(config)
-        self.read_noise_e = read_noise_e_from_config(config)
+        self.read_noise_white_e = read_noise_white_e_from_config(config)
 
     def apply(self, frames: DetectorFrames, readout_index: int) -> None:
         measured = frames.realize()
-        if self.read_noise_e > 0:
+        if self.read_noise_white_e > 0:
             frames.measured_e = measured + self.rng(frames).normal(
-                0.0, self.read_noise_e, size=measured.shape
+                0.0, self.read_noise_white_e, size=measured.shape
             )
+
+
+@register_effect("multiplicative_stateless_bad_pixels")
+class MultiplicativeStatelessBadPixels(MultiplicativeEffect):
+    """
+    Bad (dead) pixels: a fixed random fraction [detector_systematics]
+    bad_pixels_fraction of each channel's pixels reads NaN. Applied last, so every
+    array (sources, systematics, measured) is NaN there. The mask depends only on
+    the seed and the channel, so it is the same in every readout, angle and
+    dark-current value.
+    """
+
+    order = 130
+
+    def __init__(self, config: ConfigLike) -> None:
+        super().__init__(config)
+        self.fraction = float(
+            _config_get(config, SYSTEMATICS_SECTION, "bad_pixels_fraction", 0.0)
+        )
+        if not 0.0 <= self.fraction <= 1.0:
+            raise ValueError(
+                f"[{SYSTEMATICS_SECTION}] bad_pixels_fraction must be in [0, 1]; "
+                f"got {self.fraction}"
+            )
+        self._masks: Dict[tuple[str, tuple], np.ndarray] = {}
+
+    def factor(self, frames: DetectorFrames, readout_index: int) -> np.ndarray:
+        shape = np.shape(frames.systematics_e)
+        key = (frames.channel_name, shape)
+        if key not in self._masks:
+            name_hash = zlib.crc32(f"{self.name}/{frames.channel_name}".encode())
+            rng = np.random.default_rng(np.random.SeedSequence([self.seed, name_hash]))
+            bad = rng.random(shape) < self.fraction
+            self._masks[key] = np.where(bad, np.nan, 1.0)
+        return self._masks[key]
+
 
 
 def effect_order_table() -> List[tuple[float, str]]:
@@ -580,10 +609,18 @@ def build_detector_effects(config: ConfigLike) -> List[DetectorEffect]:
     for key in _config_keys(config, SYSTEMATICS_SECTION):
         if key in EFFECT_REGISTRY or key in _NON_FLAG_KEYS or key.endswith("_file"):
             continue
-        logger.warning(
-            "[detector_systematics] %s is not a registered detector effect; ignored",
-            key,
-        )
+        # other keys are effect parameters (e.g. my_effect_amplitude_e = 5.0); only one
+        # that looks like an on/off flag but names no effect is probably a typo
+        value = _config_get(config, SYSTEMATICS_SECTION, key)
+        if isinstance(value, bool) or str(value).strip().lower() in (
+            "true", "false", "yes", "no", "on", "off"
+        ):
+            logger.warning(
+                "[detector_systematics] %s = %s: no detector effect is registered under "
+                "that name; ignored",
+                key,
+                value,
+            )
 
     chosen = []
     for name, cls in EFFECT_REGISTRY.items():
@@ -609,7 +646,7 @@ def build_detector_effects(config: ConfigLike) -> List[DetectorEffect]:
     )
     if not any(effect.name in NOISE_EFFECT_NAMES for effect in effects):
         logger.warning(
-            "No readout noise is drawn (shot_noise and read_noise are off in "
+            "No readout noise is drawn (shot_noise and read_noise_white are off in "
             "[detector_systematics]): the readouts are noiseless expectations"
         )
     return effects
@@ -620,7 +657,6 @@ def _copy_frames(frames: DetectorFrames) -> DetectorFrames:
     out = copy.copy(frames)
     out.source_e = {name: np.array(arr, copy=True) for name, arr in frames.source_e.items()}
     out.systematics_e = np.array(frames.systematics_e, copy=True)
-    out.dark_e = np.array(frames.dark_e, copy=True)
     out.measured_e = None if frames.measured_e is None else frames.measured_e.copy()
     out.effect_maps = dict(frames.effect_maps)
     out.effect_kinds = dict(frames.effect_kinds)

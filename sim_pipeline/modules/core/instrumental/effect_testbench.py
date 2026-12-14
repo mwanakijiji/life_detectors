@@ -18,7 +18,11 @@ import numpy as np
 from astropy.io import fits
 
 from .channels import FITS_CHANNEL_NAMES
-from .detector import DARK_CURRENT_KEY, SYSTEMATICS_KEY
+from .detector import SYSTEMATICS_KEY
+
+# component name of the dark charge in readout files written before the dark charge
+# moved into instrum_systematics; it is folded into systematics_e when read
+_LEGACY_DARK_KEY = "dark_current"
 from .effects import DetectorEffect, DetectorFrames
 
 logger = logging.getLogger(__name__)
@@ -42,13 +46,15 @@ def frames_from_perfect_readout(
 
     The (n_dc, n_comp, n_read, ny, nx) ADU cube's dark-current slice dc_index is
     converted to e- with the GAIN card; the instrum_systematics component becomes
-    ``systematics_e``, dark_current ``dark_e`` and the rest ``source_e``. With
+    ``systematics_e`` (a ``dark_current`` component of older files is added to
+    it) and the rest ``source_e``. With
     full_frame=True the cutout is put back at Y0/X0 on a FULLNY x FULLNX frame of
     zeros, so effects using full-detector maps work. ``wavel_um`` is not stored in
     the file and is left None.
 
     Note: the file holds the noiseless per-component frames *after* the
-    expectation-changing effects of that run (e.g. dark_current, hot_pixels); the
+    expectation-changing effects of that run (e.g. additive_stateless_dark_current,
+    hot_pixels); the
     noise draws are not in it.
     """
     with fits.open(fits_path) as hdul:
@@ -78,7 +84,7 @@ def frames_from_perfect_readout(
         source_e = {
             comp: cube_e[j, i].copy()
             for j, comp in enumerate(components)
-            if comp not in (SYSTEMATICS_KEY, DARK_CURRENT_KEY)
+            if comp not in (SYSTEMATICS_KEY, _LEGACY_DARK_KEY)
         }
 
         def component(name):
@@ -89,8 +95,8 @@ def frames_from_perfect_readout(
         frames_list.append(
             DetectorFrames(
                 source_e=source_e,
-                systematics_e=component(SYSTEMATICS_KEY),
-                dark_e=component(DARK_CURRENT_KEY),
+                systematics_e=component(SYSTEMATICS_KEY)
+                + component(_LEGACY_DARK_KEY),
                 channel_name=channel_name,
                 t_frame_s=t_frame_s,
                 time_s=(angle_index * n_readouts + i) * t_frame_s,
@@ -221,7 +227,7 @@ def check_effect_io(
     component scaled by the same per-pixel factor) or "any".
 
     Always checks: apply returns None; the same source names, shapes and float
-    dtype come out (sources, systematics_e, dark_e, and measured_e if set); all
+    dtype come out (sources, systematics_e, and measured_e if set); all
     values finite; re-running after begin_angle gives the same result (reproducible
     with the seed); and, for a stateful effect, that its history is kept per
     channel. Returns {check name: passed}.
@@ -242,7 +248,6 @@ def check_effect_io(
                 same_layout, detail = False, f"{channel}: source names changed"
             arrays = list(f_after.source_e.items()) + [
                 ("systematics_e", f_after.systematics_e),
-                ("dark_e", f_after.dark_e),
             ]
             if f_after.measured_e is not None:
                 arrays.append(("measured_e", f_after.measured_e))
@@ -316,7 +321,7 @@ def check_effect_io(
         report,
     )
 
-    if effect.history_length != 0:
+    if effect.illum_history_length != 0:
         lengths = {
             ch: sum(len(h) for key, h in effect._history.items() if key[0] == ch)
             for ch in after
@@ -324,8 +329,8 @@ def check_effect_io(
         expected = {
             ch: (
                 len(after[ch])
-                if effect.history_length is None
-                else min(len(after[ch]), effect.history_length)
+                if effect.illum_history_length is None
+                else min(len(after[ch]), effect.illum_history_length)
             )
             for ch in after
         }
@@ -345,8 +350,6 @@ def _total(frames_one: DetectorFrames, component: str = "total") -> np.ndarray:
         return frames_one.recorded_e
     if component == "systematics":
         return frames_one.systematics_e
-    if component == "dark":
-        return frames_one.dark_e
     return frames_one.source_e[component]
 
 

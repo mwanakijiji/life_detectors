@@ -16,7 +16,8 @@ from modules.core.instrumental.effect_testbench import (
 from modules.core.instrumental.effects import (
     EFFECT_REGISTRY,
     AdditiveEffect,
-    DarkCurrentEffect,
+    AdditiveStatelessDarkCurrent,
+    MultiplicativeStatelessBadPixels,
     DetectorFrames,
     MultiplicativeEffect,
     ReadNoiseEffect,
@@ -67,7 +68,7 @@ class _Noise(AdditiveEffect):
 
 
 class _Remember(AdditiveEffect):
-    history_length = 2
+    illum_history_length = 2
 
     def additive_e(self, frames, readout_index):
         return 0.0
@@ -109,7 +110,7 @@ class TestBases:
             effect.apply(frames, i)
         effect.apply(_frames("output_4_dark"), 0)
         hist = effect.history(_frames("output_3_dark"))
-        assert len(hist) == 2  # history_length
+        assert len(hist) == 2  # illum_history_length
         # oldest first: totals of readouts 1 and 2 (2 + i + 0.5 + 1)
         assert np.allclose([h[0, 0] for h in hist], [4.5, 5.5])
         assert len(effect.history(_frames("output_4_dark"))) == 1
@@ -186,16 +187,18 @@ class TestRegistry:
         for name in (
             "persistence", "gain_variability", "one_over_f", "transfer_function",
             "aging_pixels", "cosmic_rays", "hot_pixels", "read_pattern", "bias",
-            "dark_current", "shot_noise", "read_noise",
+            "additive_stateless_dark_current", "shot_noise", "read_noise",
         ):
             assert EFFECT_REGISTRY[name].name == name
 
     def test_signal_chain_order(self):
         names = [name for _, name in effect_order_table()]
         assert names == [
-            "aging_pixels", "dark_current", "hot_pixels", "persistence", "shot_noise",
+            "aging_pixels", "additive_stateless_dark_current", "hot_pixels",
+            "persistence", "shot_noise",
             "cosmic_rays", "transfer_function", "gain_variability", "bias",
             "read_pattern", "one_over_f", "read_noise",
+            "multiplicative_stateless_bad_pixels",
         ]
 
     @pytest.mark.parametrize(
@@ -322,11 +325,10 @@ class _AddMap16(AdditiveEffect):
 
 
 class TestFrameModel:
-    def test_dark_defaults_to_zeros_and_is_in_total(self):
+    def test_total_is_sources_plus_systematics(self):
         frames = _frames()
-        assert np.array_equal(frames.dark_e, np.zeros((3, 4)))
-        frames.dark_e = frames.dark_e + 4.0
-        assert np.allclose(frames.total_e, 2.0 + 0.5 + 1.0 + 4.0)
+        assert not hasattr(frames, "dark_e")
+        assert np.allclose(frames.total_e, 2.0 + 0.5 + 1.0)
         # nothing realized yet: the recorded frame is the expectation
         assert frames.measured_e is None
         assert np.array_equal(frames.recorded_e, frames.total_e)
@@ -348,7 +350,6 @@ class TestFrameModel:
         _ScaleMap(SEEDED).apply(frames, 0)
         factor = np.linspace(0.5, 1.5, 12).reshape(3, 4)
         assert np.allclose(frames.measured_e, (3.5 + 15.0) * factor)
-        assert np.allclose(frames.dark_e, 0.0)
 
 
 def _big_frames(level_e=400.0, shape=(200, 200), dc_index=0, t_frame_s=10.0, dc=0.0):
@@ -363,16 +364,16 @@ def _big_frames(level_e=400.0, shape=(200, 200), dc_index=0, t_frame_s=10.0, dc=
 
 
 class TestNoiseEffects:
-    def test_dark_current_adds_expected_dark_charge(self):
+    def test_dark_current_adds_expected_dark_charge_to_systematics(self):
         frames = _big_frames(dc=0.3, t_frame_s=10.0)
-        DarkCurrentEffect(SEEDED).apply(frames, 0)
-        assert np.allclose(frames.dark_e, 3.0)
+        AdditiveStatelessDarkCurrent(SEEDED).apply(frames, 0)
+        assert np.allclose(frames.systematics_e, 3.0)
         assert np.allclose(frames.source_e["star"], 400.0)  # sources untouched
         assert frames.measured_e is None  # no draw: dark noise comes from shot noise
 
     def test_shot_noise_is_poisson_of_all_expected_charge(self):
         frames = _big_frames(level_e=400.0, dc=10.0, t_frame_s=10.0)
-        DarkCurrentEffect(SEEDED).apply(frames, 0)  # + 100 e- of dark charge
+        AdditiveStatelessDarkCurrent(SEEDED).apply(frames, 0)  # + 100 e- of dark
         effect = ShotNoiseEffect(SEEDED)
         effect.begin_angle(0)
         effect.apply(frames, 0)
@@ -421,7 +422,9 @@ class TestNoiseEffects:
         frames = synthetic_frames(n_readouts=3, shape=(16, 32))
         config = {"detector": {"read_noise": "5"}, **SEEDED}
         for effect in (
-            DarkCurrentEffect(config), ShotNoiseEffect(config), ReadNoiseEffect(config)
+            AdditiveStatelessDarkCurrent(config),
+            ShotNoiseEffect(config),
+            ReadNoiseEffect(config),
         ):
             assert all(check_effect_io(effect, frames, "any").values())
 
@@ -430,7 +433,8 @@ class TestNoiseEffects:
         config = {
             "detector": {"read_noise": "3"},
             "detector_systematics": {
-                "seed": "7", "dark_current": "True", "shot_noise": "True",
+                "seed": "7", "additive_stateless_dark_current": "True",
+                "shot_noise": "True",
                 "read_noise": "True",
             },
         }
@@ -441,9 +445,44 @@ class TestNoiseEffects:
         )
         assert len(channel.readout_frames) == 2
         no_dark, dark = channel.readout_frames[0][0], channel.readout_frames[1][0]
-        assert np.allclose(no_dark.dark_e, 0.0) and np.allclose(dark.dark_e, 20.0)
+        # 2.0 e-/pix/s x 10 s = 20 e-/pix more systematics charge
+        assert np.allclose(dark.systematics_e - no_dark.systematics_e, 20.0)
         for frames in (no_dark, dark):
             assert frames.measured_e is not None
             assert not np.array_equal(frames.measured_e, frames.total_e)
         # more dark charge, more recorded charge on average
         assert dark.measured_e.mean() > no_dark.measured_e.mean() + 10.0
+
+
+class TestBadPixels:
+    CONFIG = {"detector_systematics": {"seed": "5", "bad_pixels_fraction": "0.3"}}
+
+    def test_fraction_of_pixels_nan_in_every_array(self):
+        frames = _big_frames()
+        frames.realize()
+        MultiplicativeStatelessBadPixels(self.CONFIG).apply(frames, 0)
+        bad = np.isnan(frames.measured_e)
+        assert bad.mean() == pytest.approx(0.3, abs=0.01)
+        assert np.array_equal(np.isnan(frames.source_e["star"]), bad)
+        assert np.array_equal(np.isnan(frames.systematics_e), bad)
+        assert np.allclose(frames.measured_e[~bad], 400.0)  # good pixels untouched
+
+    def test_mask_fixed_across_readouts_angles_and_dc(self):
+        effect = MultiplicativeStatelessBadPixels(self.CONFIG)
+        masks = []
+        for angle, dc_index in [(0, 0), (1, 0), (1, 1)]:
+            effect.begin_angle(angle)
+            frames = _big_frames(dc_index=dc_index)
+            frames.angle_index = angle
+            effect.apply(frames, 0)
+            masks.append(np.isnan(frames.total_e))
+        assert all(np.array_equal(masks[0], m) for m in masks[1:])
+        # another channel has its own mask
+        other = _big_frames()
+        other.channel_name = "output_4_dark"
+        effect.apply(other, 0)
+        assert not np.array_equal(np.isnan(other.total_e), masks[0])
+
+    def test_rejects_fraction_outside_unit_interval(self):
+        with pytest.raises(ValueError):
+            MultiplicativeStatelessBadPixels({"detector_systematics": {"bad_pixels_fraction": "1.5"}})

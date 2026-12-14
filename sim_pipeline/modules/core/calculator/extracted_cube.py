@@ -42,7 +42,6 @@ from ...utils.helpers.keys import (
 from ...utils.helpers.output_dirs import run_id_from_path
 from ...utils.loader import current_log_files
 from ..instrumental.channels import FITS_CHANNEL_NAMES
-from ..instrumental.detector import DARK_CURRENT_KEY  # noqa: F401  (re-exported)
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +99,9 @@ def assemble_extracted_spectra_cubes(
         PRIMARY      the measured counts: each channel's spectrum extracted from its
                      true readout (recorded, noisy frames), numpy shape (n_cols,
                      n_readouts_total, n_channels), ADU
-        <component>  one image HDU per component (each source, instrum_systematics,
-                     dark_current), same shape: each extracted from its own noiseless
-                     frame (expectations, for checking)
+        <component>  one image HDU per component (each source, instrum_systematics),
+                     same shape: each extracted from its own noiseless frame
+                     (expectations, for checking)
         EXPECTED     the sum of the components: the noiseless expectation of PRIMARY
         ERROR        1-sigma the extraction reports for PRIMARY, same shape, ADU
         ERROR_ANALYTIC  analytic 1-sigma of the noise drawn (a check), same shape
@@ -114,9 +113,9 @@ def assemble_extracted_spectra_cubes(
         READOUTS     table: angle_deg, angle_index, readout_index
 
     The DC values are the ``dc_rates`` stored in the angle files (one extracted
-    slice per DC, each with its own noise draws). The dark_current component is the
-    dark charge extracted from its own 2D frame (the dark_current detector effect),
-    like the other components. (Angle files without the measured spectrum fall back
+    slice per DC, each with its own noise draws). The dark charge (the
+    additive_stateless_dark_current detector effect) is part of the
+    instrum_systematics component. (Angle files without the measured spectrum fall back
     to PRIMARY = EXPECTED.)
 
     Returns: the written file paths.

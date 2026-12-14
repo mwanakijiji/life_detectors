@@ -500,6 +500,9 @@ class InstrumentDepTerms:
         box_half_height = float(
             _config_get(self.config, "extraction", "box_half_height_pix", 1.0)
         )
+        min_good_profile_fraction = float(
+            _config_get(self.config, "extraction", "min_good_profile_fraction", 1e-3)
+        )
         # the per-column wavelengths are needed to know which columns are on the trace
         solution = self.load_wavel_solution()
         if not self.true_readout_file_names:
@@ -515,6 +518,7 @@ class InstrumentDepTerms:
             profile_sigma_y=float(profile_sigma_y),
             box_half_height=box_half_height,
             method=method,
+            min_good_profile_fraction=min_good_profile_fraction,
             dc_rates=dc_rates,
             true_readout_files=self.true_readout_file_names or None,
             noise_model=self.noise_model(),

@@ -125,10 +125,15 @@ class TestSmokeTestHelpers:
 
 
 @pytest.mark.smoke
-def test_smoke_run_writes_small_cubes_quickly(tmp_path):
+@pytest.mark.parametrize("reads_per_angle", [None, 3])
+def test_smoke_run_writes_small_cubes_quickly(tmp_path, reads_per_angle):
     cfg = configparser.ConfigParser()
     cfg.optionxform = str
     cfg.read(MAIN_CONFIG)
+    if reads_per_angle is not None:
+        # several readouts per angle (fewer angles, to keep the run small)
+        cfg["smoke_test"]["observation.N_int_per_angle"] = str(reads_per_angle)
+        cfg["smoke_test"]["observation.N_angles"] = "6"
     model_file = cfg["astrophysical_sources_library"]["exoplanet_model_10pc"]
     if not Path(model_file).exists():
         pytest.skip(f"model planet spectrum not found: {model_file}")
@@ -167,6 +172,8 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path):
     expected_cols = int(round(expected_bins * 2.2))
     with fits.open(cubes[0]) as hdul:
         assert hdul[0].data.shape == (expected_cols, n_angles * n_read, 4)
+        assert hdul[0].header["NREADANG"] == n_read
+        assert list(hdul["READOUTS"].data["readout_index"]) == list(range(n_read)) * n_angles
     assert not list(intermediate.glob("perfect_astro_sig_readout_full_example_*.fits"))
     assert (
         len(list(intermediate.glob("perfect_astro_sig_readout_angle_*.fits")))
@@ -177,13 +184,20 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path):
     assert len(true_readouts) == 4 * n_angles
     with fits.open(true_readouts[0]) as hdul:
         assert hdul[0].header["NOISY"] is True
+        recorded, expected = hdul[0].data, hdul["EXPECTED"].data
+        assert recorded.shape[1] == n_read
+        if n_read > 1:
+            # the same expectation in every readout of an angle, its own noise in each
+            np.testing.assert_allclose(expected[:, 0], expected[:, 1])
+            assert not np.allclose(recorded[:, 0], recorded[:, 1])
     # alongside: the true readout + each detector effect's 2D map
     effect_maps = sorted(intermediate.glob("true_readout_effects_angle_*_CH*.fits"))
     assert len(effect_maps) == 4 * n_angles
     with fits.open(effect_maps[0]) as hdul, fits.open(true_readouts[0]) as true_hdul:
         header = hdul[0].header
         assert [header[f"SLICE{i}"] for i in range(header["NSLICE"])] == [
-            "true_readout", "dark_current", "shot_noise", "read_noise"
+            "true_readout", "additive_stateless_dark_current", "shot_noise",
+            "read_noise",
         ]
         np.testing.assert_array_equal(hdul[0].data[0], true_hdul[0].data)
     # S/N cube: the empirical S/N (a stub, NaN for now) and the analytic check

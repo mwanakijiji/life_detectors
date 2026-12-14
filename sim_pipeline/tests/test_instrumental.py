@@ -17,13 +17,12 @@ from astropy.io import fits
 
 from modules.core.instrumental.channels import OutputChannel
 from modules.core.instrumental.detector import (
-    DARK_CURRENT_KEY,
     SYSTEMATICS_KEY,
     Detector,
 )
 from modules.core.instrumental.dispersion import DispersionLaw
 from modules.core.instrumental.effects import (
-    DarkCurrentEffect,
+    AdditiveStatelessDarkCurrent,
     DetectorEffect,
     DetectorFrames,
     HotPixelsEffect,
@@ -1120,7 +1119,7 @@ class TestDetectorEffects:
                 "persistence": "True",
                 "shot_noise": "True",
                 "hot_pixels": "1",
-                "dark_current": "True",
+                "additive_stateless_dark_current": "True",
                 "cosmic_rays": "False",
                 "hot_pixels_2d_file": "/tmp/hot.fits",
             },
@@ -1128,7 +1127,7 @@ class TestDetectorEffects:
         with caplog.at_level("INFO"):
             effects = build_detector_effects(config)
         assert [e.name for e in effects] == [
-            "dark_current",
+            "additive_stateless_dark_current",
             "hot_pixels",
             "persistence",
             "shot_noise",
@@ -1148,8 +1147,12 @@ class TestDetectorEffects:
         with pytest.raises(ValueError, match="True or False"):
             build_detector_effects({"detector_systematics": {"shot_noise": "maybe"}})
         with caplog.at_level("WARNING"):
-            build_detector_effects({"detector_systematics": {"nope": "True"}})
-        assert "nope is not a registered detector effect" in caplog.text
+            build_detector_effects(
+                {"detector_systematics": {"nope": "True", "my_amplitude_e": "5.0"}}
+            )
+        assert "nope = True: no detector effect is registered" in caplog.text
+        # an effect parameter is not mistaken for a misspelt flag
+        assert "my_amplitude_e" not in caplog.text
         # no noise effect on: warned that the readouts are noiseless
         assert "noiseless" in caplog.text
 
@@ -1214,14 +1217,14 @@ class TestDetectorReadouts:
             assert hdul[0].header["QE"] == 0.8
             hdu = hdul["CH3DK"]
             # (dark-current values, components, readouts, y, x)
-            assert hdu.data.shape == (1, 3, 2, 400, 400)
+            assert hdu.data.shape == (1, 2, 2, 400, 400)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (0, 0)
             assert hdu.header["BUNIT"] == "adu"
             assert (hdu.header["NDC"], hdu.header["DC0"]) == (1, 0.0)
-            assert [hdu.header[f"COMP{i}"] for i in range(3)] == [
+            assert hdu.header["NCOMP"] == 2
+            assert [hdu.header[f"COMP{i}"] for i in range(2)] == [
                 "star",
                 SYSTEMATICS_KEY,
-                DARK_CURRENT_KEY,
             ]
             frames = channels_with_frames["output_3_dark"].readout_frames[0][0]
             assert np.allclose(hdu.data[0, 0, 0], frames.source_e["star"] / 2.0)
@@ -1235,7 +1238,7 @@ class TestDetectorReadouts:
         assert (y0, y1, x0, x1) == (100, 103, 300, 307)
         with fits.open(file_name) as hdul:
             hdu = hdul["CH3DK"]
-            assert hdu.data.shape == (1, 3, 2, 3, 7)
+            assert hdu.data.shape == (1, 2, 2, 3, 7)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (100, 300)
             assert (hdu.header["FULLNY"], hdu.header["FULLNX"]) == (400, 400)
             full = channel.readout_frames[0][0].source_e["star"] / 2.0
@@ -1364,7 +1367,7 @@ class TestDetectorReadouts:
             detector_geometry_config,
             read_noise="6.0",
             dc_rates=dc_rates,
-            effects=[DarkCurrentEffect({})],
+            effects=[AdditiveStatelessDarkCurrent({})],
         )
         file_name = str(tmp_path / "readouts.fits")
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
@@ -1376,9 +1379,9 @@ class TestDetectorReadouts:
         channel = channels["output_3_dark"]
         star = extracted["output_3_dark"]["star"]
         systematics = extracted["output_3_dark"][SYSTEMATICS_KEY]
-        dark = extracted["output_3_dark"][DARK_CURRENT_KEY]
         error = channel.extracted_error_adu
-        assert star.shape == systematics.shape == dark.shape == error.shape == (2, 3, 7)
+        assert star.shape == systematics.shape == error.shape == (2, 3, 7)
+        assert set(extracted["output_3_dark"]) == {"star", SYSTEMATICS_KEY}
         assert error.unit == u.adu
         assert channel.extracted_vark_adu2.shape == (2, 3, 7)
 
@@ -1393,8 +1396,12 @@ class TestDetectorReadouts:
         for i_dc, dc in enumerate(dc_rates):
             for i, frames in enumerate(channel.readout_frames[i_dc]):
                 star_adu = frames.source_e["star"][y0:y1, x0:x1] / gain
-                dark_adu = frames.dark_e[y0:y1, x0:x1] / gain
-                np.testing.assert_allclose(dark_adu, dc * t / gain)
+                # the systematics are the readout ramp plus the dark charge
+                sys_adu = frames.systematics_e[y0:y1, x0:x1] / gain
+                sys0_adu = channel.readout_frames[0][i].systematics_e[y0:y1, x0:x1] / gain
+                np.testing.assert_allclose(
+                    sys_adu - sys0_adu, (dc - dc_rates[0]) * t / gain
+                )
                 # noiseless frames: the weights' variance is that of the recorded
                 # (= expected) charge, dark charge included
                 total_e = frames.total_e[y0:y1, x0:x1]
@@ -1406,7 +1413,8 @@ class TestDetectorReadouts:
                     star.value[i_dc, i], np.sum(phi * star_adu / sigma2, axis=0) / denom
                 )
                 np.testing.assert_allclose(
-                    dark.value[i_dc, i], np.sum(phi * dark_adu / sigma2, axis=0) / denom
+                    systematics.value[i_dc, i],
+                    np.sum(phi * sys_adu / sigma2, axis=0) / denom,
                 )
                 np.testing.assert_allclose(error.value[i_dc, i] ** 2, 1.0 / denom)
         # more dark current, larger errors
@@ -1576,7 +1584,7 @@ class TestTrueReadouts:
             },
             "detector_systematics": {
                 "seed": "11",
-                "dark_current": "True",
+                "additive_stateless_dark_current": "True",
                 "shot_noise": "True",
                 "read_noise": "True",
             },
@@ -1637,7 +1645,7 @@ class TestTrueReadouts:
             "detector_systematics": {"seed": "3"},
         }
         effects = [
-            DarkCurrentEffect(config),
+            AdditiveStatelessDarkCurrent(config),
             _HalfGainEffect(config),
             ShotNoiseEffect(config),
             ReadNoiseEffect(config),
@@ -1662,7 +1670,8 @@ class TestTrueReadouts:
             true_readout = np.asarray(hdul[0].data)
         with fits.open(effect_files["CH3DK"]) as hdul:
             header, cube = hdul[0].header, np.asarray(hdul[0].data)
-        names = ["true_readout", "toy_ramp", "dark_current", "toy_half_gain",
+        names = ["true_readout", "toy_ramp", "additive_stateless_dark_current",
+                 "toy_half_gain",
                  "shot_noise", "read_noise"]
         kinds = ["true_readout", "additive", "additive", "multiplicative",
                  "additive", "additive"]

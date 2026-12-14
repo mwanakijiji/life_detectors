@@ -20,24 +20,18 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-def _replace_non_finite_with_median(array: np.ndarray) -> np.ndarray:
-    # as in the original: let the solve go through instead of failing on infs/NaNs
-    finite = np.isfinite(array)
-    if not finite.all() and finite.any():
-        array = array.copy()
-        array[~finite] = np.median(array[finite])
-    return array
-
-
 def floor_variance(variance: np.ndarray) -> np.ndarray:
-    """Replace zero/negative/non-finite variances with
-    the median of the positive ones.
+    """Replace zero/negative (finite) variances with the median of the positive ones,
+    so no pixel gets infinite weight. Non-finite variances (bad pixels) are left
+    NaN: the extraction masks those pixels out.
     """
     variance = np.asarray(variance, dtype=float).copy()
-    good = np.isfinite(variance) & (variance > 0)
+    finite = np.isfinite(variance)
+    good = finite & (variance > 0)
     if not good.any():
         raise ValueError("Variance image has no positive finite values")
-    variance[~good] = np.median(variance[good])
+    variance[finite & ~good] = np.median(variance[good])
+    variance[~finite] = np.nan
     return variance
 
 
@@ -49,12 +43,26 @@ class SharpBirchallExtractor:
     Args:
         profiles: (n_spec, ny, nx) spectral profiles, each normalized so it sums to
             1 down each illuminated column (so eta is the column's total flux).
-        variance: (ny, nx) per-pixel variance, in the data's units squared.
+        variance: (ny, nx) per-pixel variance, in the data's units squared. Pixels
+            with a non-finite variance (bad pixels) are masked: they get zero
+            weight and are left out of the fit, so each column's flux comes from
+            its good pixels only. A column with profile weight but no good pixel
+            gets NaN flux and variance (nothing is filled in).
         read_noise: read noise (data units, rms), used only for vark (Eqn 19).
+        min_good_profile_fraction: a spectrum's column is also NaN when its good
+            pixels carry less than this fraction of the column's profile (sum of
+            phi over the good pixels / over all pixels); otherwise a column that
+            lost its core pixels would be fit from the profile's far wings, with a
+            meaningless flux and enormous variance. 0: only columns with no good
+            pixel at all are NaN.
     """
 
     def __init__(
-        self, profiles: np.ndarray, variance: np.ndarray, read_noise: float = 0.0
+        self,
+        profiles: np.ndarray,
+        variance: np.ndarray,
+        read_noise: float = 0.0,
+        min_good_profile_fraction: float = 0.0,
     ) -> None:
         self.phi = np.asarray(profiles, dtype=float)  # (i, j, k) = (spec, y, x)
         if self.phi.ndim != 3:
@@ -63,20 +71,37 @@ class SharpBirchallExtractor:
         self.variance = floor_variance(variance)
         self.n_rd = float(read_noise)
 
-        # S^-2
-        self.S_inv_squared = 1.0 / self.variance
+        # good (unmasked) pixels: finite variance
+        self.good = np.isfinite(self.variance)
+        # S^-2, zero on masked pixels (they drop out of every sum below)
+        self.S_inv_squared = np.zeros_like(self.variance)
+        self.S_inv_squared[self.good] = 1.0 / self.variance[self.good]
         phi_S = self.phi * self.S_inv_squared
         phi_T = np.transpose(self.phi, (1, 0, 2))
+        phi_good = self.phi * self.good
 
         # Sharp+ Eqn. 9: C_il = sum_j phi_ij phi_lj / S_j^2, per column k
-        self.c_matrix = _replace_non_finite_with_median(
-            np.einsum("ijk,jlk->ilk", phi_S, phi_T)
-        )
+        self.c_matrix = np.einsum("ijk,jlk->ilk", phi_S, phi_T)
         # Sharp+ Eqn. 19: C'_il = sum_j phi_ij phi_lj ; b'_i = sum_j phi_ij (S_j^2 -
-        # n_rd^2)
-        self.c_mat_prime = np.einsum("ijk,jlk->ilk", self.phi, phi_T)
+        # n_rd^2), over the good pixels
+        self.c_mat_prime = np.einsum("ijk,jlk->ilk", phi_good, phi_T)
         self.b_mat_prime = np.einsum(
-            "ijk,jk->ik", self.phi, self.variance - self.n_rd**2
+            "ijk,jk->ik",
+            phi_good,
+            np.where(self.good, self.variance, 0.0) - self.n_rd**2 * self.good,
+        )
+        # (n_spec, nx): spectra with profile weight in a column but (almost) none
+        # of it on good pixels; their flux and variance are NaN
+        profile_sum = np.abs(self.phi).sum(axis=1)
+        good_sum = np.abs(phi_good).sum(axis=1)
+        has_profile = profile_sum > 0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            self.good_profile_fraction = np.where(
+                has_profile, good_sum / profile_sum, np.nan
+            )
+        self.masked_out = has_profile & (
+            (good_sum == 0)
+            | (self.good_profile_fraction < float(min_good_profile_fraction))
         )
 
         # Per-column pseudo-inverses (minimum-norm least-squares solutions, as the
@@ -90,6 +115,8 @@ class SharpBirchallExtractor:
         # removed);
         # independent of the data frame, so solved once here
         self.vark = np.einsum("kil,lk->ik", c_prime_pinv, self.b_mat_prime)
+        self.var_flux[self.masked_out] = np.nan
+        self.vark[self.masked_out] = np.nan
 
     def _pinv_per_column(self, matrix: np.ndarray) -> np.ndarray:
         stacked = np.moveaxis(matrix, -1, 0)  # (n_cols, n_spec, n_spec)
@@ -120,10 +147,12 @@ class SharpBirchallExtractor:
         single = D.ndim == 2
         frames = D[np.newaxis] if single else D
 
-        # Sharp+ Eqn. 10: b_i = sum_j phi_ij D_j / S_j^2, per column k
-        b = np.einsum("ijk,fjk->fik", self.phi, frames * self.S_inv_squared)
-        b = np.stack([_replace_non_finite_with_median(b_f) for b_f in b])
+        # Sharp+ Eqn. 10: b_i = sum_j phi_ij D_j / S_j^2, per column k; masked
+        # pixels contribute nothing (a NaN at an unmasked pixel propagates)
+        weighted = np.where(self.good, frames * self.S_inv_squared, 0.0)
+        b = np.einsum("ijk,fjk->fik", self.phi, weighted)
         flux = np.einsum("kil,flk->fik", self._c_pinv, b)
+        flux[:, self.masked_out] = np.nan
 
         return (flux[0] if single else flux), self.var_flux, self.vark
 

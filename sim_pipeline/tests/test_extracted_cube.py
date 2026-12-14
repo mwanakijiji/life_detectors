@@ -44,7 +44,7 @@ def _per_dc(fn, angle, i_ch):
 
 
 def _dark_value(i_dc):
-    # the dark_current component (extracted from its own frame): grows with DC
+    # the dark charge (part of the instrum_systematics component): grows with DC
     return 3.0 * DC_RATES[i_dc]
 
 
@@ -72,13 +72,15 @@ def _write_angle_files(
             np.array(DC_RATES) * u.electron / (u.pix * u.s)
         )
     n_dc = len(DC_RATES)
-    dark = np.stack([np.full((N_READ, N_BINS), _dark_value(i)) for i in range(n_dc)])
+    # instrum_systematics: a 0.5 ADU pedestal plus the dark charge
+    systematics = np.stack(
+        [np.full((N_READ, N_BINS), 0.5 + _dark_value(i)) for i in range(n_dc)]
+    )
     for angle in angles:
         extracted = {
             name: {
                 "star": _per_dc(_star_value, angle, i_ch) * u.adu,
-                "instrum_systematics": np.full((n_dc, N_READ, N_BINS), 0.5) * u.adu,
-                "dark_current": dark * u.adu,
+                "instrum_systematics": systematics * u.adu,
             }
             for i_ch, name in enumerate(CHANNELS)
         }
@@ -110,7 +112,7 @@ def _write_angle_files(
             extraction_method="sharp_birchall" if with_errors else "box_sum",
             wavel_solution=solution,
             extracted_spectra_adu=measured,
-            detector_effect_names=["dark_current", "shot_noise"],
+            detector_effect_names=["additive_stateless_dark_current", "shot_noise"],
         )
 
 
@@ -166,16 +168,19 @@ def test_assembles_one_cube_per_dc_with_readouts_ordered_by_angle(
                             hdul["ERROR"].data[:, col, i_ch], expected_error
                         )
 
-            # the dark charge is a component like the others (no flat pedestal)
-            dark = hdul["DARK_CURRENT"].data
-            assert np.allclose(dark, _dark_value(i_dc))
-            expected = star + hdul["INSTRUM_SYSTEMATICS"].data + dark
+            # the dark charge is in the systematics (no separate component)
+            assert "DARK_CURRENT" not in hdul
+            systematics = hdul["INSTRUM_SYSTEMATICS"].data
+            assert np.allclose(systematics, 0.5 + _dark_value(i_dc))
+            expected = star + systematics
             assert np.allclose(hdul["EXPECTED"].data, expected)
             # no measured spectrum in these files: PRIMARY falls back to EXPECTED
             assert hdul[0].header["MEASURED"] is False
             assert np.allclose(total, expected)
             assert np.allclose(hdul["ERROR_ANALYTIC"].data, 2.0 * hdul["ERROR"].data)
-            assert hdul[0].header["DETEFFS"] == "dark_current, shot_noise"
+            assert hdul[0].header["DETEFFS"] == (
+                "additive_stateless_dark_current, shot_noise"
+            )
 
             readouts = hdul["READOUTS"].data
             assert np.allclose(readouts["angle_deg"], np.repeat(sorted_angles, N_READ))
@@ -216,7 +221,6 @@ def test_no_error_hdu_without_errors(
         assert {h.name for h in hdul[1:-3]} == {
             "STAR",
             "INSTRUM_SYSTEMATICS",
-            "DARK_CURRENT",
             "EXPECTED",
         }
 

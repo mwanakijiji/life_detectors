@@ -99,6 +99,7 @@ from modules.utils.helpers.spectra import (
 )
 from modules.viz.spectra import plot_planet_population_sample
 from modules.viz.time_series import (
+    counts_vs_time_file_name,
     counts_vs_time_products_for_cubes,
     plot_binned_photoelectron_cube,
 )
@@ -542,7 +543,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #   [detector] dark-current value, runs every effect switched on in
     #   [detector_systematics], in signal-chain order: dark charge, systematics,
     #   the shot-noise (Poisson) and read-noise (Gaussian) draws, ... (DetectorFrames:
-    #   per-component expectations source_e, systematics_e, dark_e, total_e, and
+    #   per-component expectations source_e, systematics_e (incl. dark), total_e, and
     #   the realization measured_e; plus time_s / angle_index / readout_index /
     #   dc_index / wavel_um); stores channel.readout_frames[i_dc][i_readout] )
     # FYI out: log "Applied <n> detector effect(s) (<names>) over <n> readout(s) x
@@ -593,7 +594,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     )
     # ( same as above, but only the trace's bounding box plus [detector]
     #   buffer_footprint (header Y0, X0, BUFFY, BUFFX, FULLNY, FULLNX); each
-    #   component (sources, instrum_systematics, dark_current) in its own noiseless
+    #   component (sources, instrum_systematics incl. dark) in its own noiseless
     #   frame (header PERFECT = True): for checking, NOT what a detector readout
     #   looks like; remembered as the file the extraction reads )
     # FYI out: {int}perfect_astro_sig_readout_angle_<angle>_qe_<qe>.fits;
@@ -1052,7 +1053,7 @@ def run_single_calculation(
         #   angle) and stacks them; returns the written paths )
         # FYI out: {counts}extracted_cube_qe_<qe>_dc_<dc>.fits per DC value:
         #          PRIMARY measured (noisy) spectra (n_cols, n_readouts_total, 4)
-        #          ADU, one HDU per component (noiseless; incl. DARK_CURRENT),
+        #          ADU, one HDU per component (noiseless; dark in SYSTEMATICS),
         #          EXPECTED, ERROR, ERROR_ANALYTIC, WAVELENGTH, BINS and READOUTS;
         #          log "Wrote extracted-spectra cube ..., shape ..." per file;
         #          WARNING "No angle HDF5 files for QE ..." if none found
@@ -1106,9 +1107,24 @@ def run_single_calculation(
         #          tables; log "Wrote counts-vs-<x_axis> FITS (...) to ..."
         # out:     the same names with .png (always, independent of print_fyi_plots);
         #          log "Saved counts-vs-<x_axis> plot (...) to ..."
-        counts_vs_time_products_for_cubes(
+        counts_vs_time_written = counts_vs_time_products_for_cubes(
             cube_file_names, x_axis=x_axis, config=config, write_fits=True, plot=True
         )
+        # the plots of the last cube (last DC value), as an example to look at
+        example_pngs = [
+            os.path.abspath(f) for f in counts_vs_time_written if f.endswith(".png")
+        ]
+        if cube_file_names and example_pngs:
+            last_prefix = os.path.abspath(
+                counts_vs_time_file_name(cube_file_names[-1], None, x_axis)
+            ).rsplit("_total", 1)[0] + "_"
+            example_pngs = [f for f in example_pngs if f.startswith(last_prefix)]
+            logger.info(
+                "Example counts-vs-%s plots for inspection (QE %.2f, last DC value):\n%s",
+                x_axis,
+                qe,
+                "\n".join(f"  {f}" for f in example_pngs),
+            )
 
         logger.info(
             "Detector outputs for QE %.2f under %s:\n"

@@ -102,7 +102,7 @@ class TestBufferedReadoutCutout:
             hdu = hdul["CH3DK"]
             # trace bbox (100:103, 300:307) plus 4 pixels on every side
             # (n_dc, n_comp = star + systematics + dark, n_read, y, x)
-            assert hdu.data.shape == (1, 3, 2, 3 + 8, 7 + 8)
+            assert hdu.data.shape == (1, 2, 2, 3 + 8, 7 + 8)
             assert (hdu.header["Y0"], hdu.header["X0"]) == (96, 296)
             assert (hdu.header["BUFFY"], hdu.header["BUFFX"]) == (4, 4)
             full = channel.readout_frames[0][0].source_e["star"] / 2.0
@@ -119,7 +119,7 @@ class TestBufferedReadoutCutout:
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s)
         with fits.open(file_name) as hdul:
             header = hdul["CH3DK"].header
-            assert hdul["CH3DK"].data.shape == (1, 3, 2, 3, 7)
+            assert hdul["CH3DK"].data.shape == (1, 2, 2, 3, 7)
             assert (header["BUFFY"], header["BUFFX"]) == (0, 0)
 
     def test_full_frame_ignores_buffer(self, tmp_path):
@@ -128,7 +128,7 @@ class TestBufferedReadoutCutout:
         write_detector_readouts(channels, file_name, t_frame=10.0 * u.s, cutout=False)
         with fits.open(file_name) as hdul:
             header = hdul["CH3DK"].header
-            assert hdul["CH3DK"].data.shape == (1, 3, 2, 400, 400)
+            assert hdul["CH3DK"].data.shape == (1, 2, 2, 400, 400)
             assert (header["Y0"], header["X0"]) == (0, 0)
 
     @pytest.mark.parametrize("method", ["sharp_birchall", "box_sum"])
