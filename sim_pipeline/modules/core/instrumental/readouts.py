@@ -243,6 +243,59 @@ def _effect_maps_cube(
     return names, kinds, cube
 
 
+_EFFECT_MAPS_COMMENTS = (
+    "Slice 0: the true readout (recorded frames). Slices 1..: each detector "
+    "effect in the order applied (signal chain).",
+    "Multiplicative: factor map. Additive: change made to the recorded frame "
+    "(ADU), e.g. charge added or noise drawn.",
+)
+
+
+def _effect_maps_hdu(
+    output_channel: OutputChannel,
+    t_frame: u.Quantity,
+    recorded_adu: np.ndarray,
+    hdu_class: type,
+    cutout: bool = True,
+) -> tuple[fits.PrimaryHDU | fits.ImageHDU, list[str], list[str]]:
+    """
+    One channel's effect-map cube as an HDU of hdu_class (PrimaryHDU or ImageHDU):
+    (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout (ADU) and slice
+    i >= 1 the i-th detector effect's 2D map, cut out around the trace if cutout.
+    Header: EFFMAPS, CHANNEL, TFRAME, NSLICE, NREAD, NDC/DC0.., SLICEi/KINDi/BUNITi
+    and the geometry cards. Returns (hdu, effect names, effect kinds).
+    """
+    names, kinds, maps = _effect_maps_cube(output_channel)
+    cube = np.concatenate([np.asarray(recorded_adu)[np.newaxis], maps])
+    cube, cards = _cutout_and_cards(output_channel, cube, cutout)
+    fits_channel = FITS_CHANNEL_NAMES[output_channel.name]
+    if hdu_class is fits.PrimaryHDU:
+        hdu = fits.PrimaryHDU(data=cube)
+    else:
+        hdu = hdu_class(data=cube, name=fits_channel)
+    header = hdu.header
+    header[EFFECT_MAPS_KEY] = (True, "True readout + each detector effect's 2D map")
+    header["CHANNEL"] = (fits_channel, "Output channel")
+    header["TFRAME"] = (t_frame.to_value(u.s), "Integration time of one frame [s]")
+    header["NSLICE"] = (cube.shape[0], "Slices (first numpy axis): readout + effects")
+    header["NREAD"] = (cube.shape[2], "Number of readouts (numpy axis 2)")
+    for key, val in _dc_cards(_dc_rates_of_frames(_frames_by_dc(output_channel))).items():
+        header[key] = val
+    slices = [(TRUE_READOUT_SLICE, TRUE_READOUT_SLICE)] + list(zip(names, kinds))
+    for i, (name, kind) in enumerate(slices):
+        header[f"SLICE{i}"] = (name, f"Slice {i}: true readout or effect name")
+        header[f"KIND{i}"] = (kind, f"Slice {i}: true_readout/additive/multiplicative")
+        header[f"BUNIT{i}"] = (
+            "dimensionless" if kind == "multiplicative" else "adu",
+            f"Slice {i} unit",
+        )
+    for key, val in cards.items():
+        header[key] = val
+    for comment in _EFFECT_MAPS_COMMENTS:
+        header["COMMENT"] = comment
+    return hdu, names, kinds
+
+
 def write_effect_maps(
     output_channel: OutputChannel,
     file_name: str,
@@ -268,45 +321,74 @@ def write_effect_maps(
     recorded_adu: (n_dc, n_readouts, ny, nx) the channel's recorded frames (full
     frame; cut out here like the true readout).
     """
-    names, kinds, maps = _effect_maps_cube(output_channel)
-    cube = np.concatenate([np.asarray(recorded_adu)[np.newaxis], maps])
-    cube, cards = _cutout_and_cards(output_channel, cube, cutout)
+    hdu, names, kinds = _effect_maps_hdu(
+        output_channel, t_frame, recorded_adu, fits.PrimaryHDU, cutout=cutout
+    )
     fits_channel = FITS_CHANNEL_NAMES[output_channel.name]
-    hdu = fits.PrimaryHDU(data=cube)
-    header = hdu.header
-    header[EFFECT_MAPS_KEY] = (True, "True readout + each detector effect's 2D map")
-    header["CHANNEL"] = (fits_channel, "Output channel")
-    header["TFRAME"] = (t_frame.to_value(u.s), "Integration time of one frame [s]")
-    header["NSLICE"] = (cube.shape[0], "Slices (first numpy axis): readout + effects")
-    header["NREAD"] = (cube.shape[2], "Number of readouts (numpy axis 2)")
-    for key, val in _dc_cards(_dc_rates_of_frames(_frames_by_dc(output_channel))).items():
-        header[key] = val
-    slices = [(TRUE_READOUT_SLICE, TRUE_READOUT_SLICE)] + list(zip(names, kinds))
-    for i, (name, kind) in enumerate(slices):
-        header[f"SLICE{i}"] = (name, f"Slice {i}: true readout or effect name")
-        header[f"KIND{i}"] = (kind, f"Slice {i}: true_readout/additive/multiplicative")
-        header[f"BUNIT{i}"] = (
-            "dimensionless" if kind == "multiplicative" else "adu",
-            f"Slice {i} unit",
-        )
-    for key, val in cards.items():
-        header[key] = val
     for key, val in (header_cards or {}).items():
-        header[key] = val
-    header["COMMENT"] = (
-        "Slice 0: the true readout (recorded frames). Slices 1..: each detector "
-        "effect in the order applied (signal chain)."
-    )
-    header["COMMENT"] = (
-        "Multiplicative: factor map. Additive: change made to the recorded frame "
-        "(ADU), e.g. charge added or noise drawn."
-    )
+        hdu.header[key] = val
     Path(file_name).parent.mkdir(parents=True, exist_ok=True)
     hdu.writeto(file_name, overwrite=True)
     logger.info(
         "Wrote effect maps (%s: true readout + %s) to %s",
         fits_channel,
         ", ".join(f"{n} ({k})" for n, k in zip(names, kinds)) or "no effects",
+        file_name,
+    )
+    return file_name
+
+
+@pipeline_stage(depends_on=("expose_plus_detector_effects",))
+def write_effect_maps_full_example(
+    output_channels: dict,
+    file_name: str,
+    t_frame: u.Quantity,
+    header_cards: dict | None = None,
+) -> str:
+    """
+    Write one full-frame FITS file of every channel's true readout and detector-effect
+    maps, in the style of the full-frame per-source example: an empty PRIMARY (TFRAME,
+    EFFMAPS and header_cards, e.g. ANGLE, QE), then one image HDU per output channel
+    (EXTNAME = CH1BR, CH2BR, CH3DK or CH4DK) holding (n_slices, n_dc, n_readouts,
+    ny, nx) on the full detector: slice 0 the true readout (ADU), slice i >= 1 what
+    the i-th detector effect did, in the order applied (multiplicative: factor map;
+    additive: change to the recorded frame, ADU). The same slices as the per-channel
+    true_readout_effects_angle_* cutouts (see write_effect_maps).
+    """
+    primary = fits.PrimaryHDU()
+    primary.header["TFRAME"] = (
+        t_frame.to_value(u.s),
+        "Integration time of one frame [s]",
+    )
+    primary.header[EFFECT_MAPS_KEY] = (
+        True,
+        "True readout + each detector effect's 2D map",
+    )
+    primary.header["COMMENT"] = (
+        "Full frame. One HDU per output channel: slice 0 the true readout, then "
+        "each detector effect's 2D map."
+    )
+    for key, val in (header_cards or {}).items():
+        primary.header[key] = val
+
+    hdus = [primary]
+    described = []
+    for output_channel in output_channels.values():
+        recorded_adu, _, _ = _recorded_cube_adu(output_channel)
+        hdu, names, kinds = _effect_maps_hdu(
+            output_channel, t_frame, recorded_adu, fits.ImageHDU, cutout=False
+        )
+        hdus.append(hdu)
+        described.append(
+            f"{hdu.name}: "
+            + (", ".join(f"{n} ({k})" for n, k in zip(names, kinds)) or "no effects")
+        )
+
+    Path(file_name).parent.mkdir(parents=True, exist_ok=True)
+    fits.HDUList(hdus).writeto(file_name, overwrite=True)
+    logger.info(
+        "Wrote full-frame effect maps (true readout + %s) to %s",
+        "; ".join(described),
         file_name,
     )
     return file_name

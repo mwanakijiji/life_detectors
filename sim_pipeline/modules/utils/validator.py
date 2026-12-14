@@ -37,7 +37,7 @@ class ConfigValidator:
         self.required_nulling_fields = ["distance", "pl_temp"]
 
         self.required_detector_fields = [
-            "read_noise",
+            "read_noise_white_sigma_e",
             "dark_current",
             "gain",
             "quantum_efficiency",

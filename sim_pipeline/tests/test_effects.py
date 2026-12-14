@@ -29,8 +29,8 @@ from modules.core.instrumental.effects import (
 )
 from modules.core.instrumental.readouts import write_detector_readouts
 
-SEEDED = {"detector_systematics": {"seed": "123"}}
-NO_RESET = {"detector_systematics": {"seed": "123", "reset_each_angle": "False"}}
+SEEDED = {"detector_systematics_switchboard": {"seed": "123"}}
+NO_RESET = {"detector_systematics_switchboard": {"seed": "123", "reset_each_angle": "False"}}
 
 
 def _frames(channel_name="output_3_dark", readout_index=0, angle_index=0):
@@ -167,7 +167,7 @@ class TestRegistry:
 
             assert EFFECT_REGISTRY["_test_effect"] is _Third
             effects = build_detector_effects(
-                {"detector_systematics": {"_test_effect": "True", "seed": "1"}}
+                {"detector_systematics_switchboard": {"_test_effect": "True", "seed": "1"}}
             )
             assert isinstance(effects[0], _Third)
 
@@ -178,7 +178,7 @@ class TestRegistry:
 
             with pytest.raises(ValueError, match="no 'order'"):
                 build_detector_effects(
-                    {"detector_systematics": {"_test_effect": "True", "seed": "1"}}
+                    {"detector_systematics_switchboard": {"_test_effect": "True", "seed": "1"}}
                 )
         finally:
             EFFECT_REGISTRY.pop("_test_effect", None)
@@ -432,7 +432,7 @@ class TestNoiseEffects:
         channel, _ = channel_with_signal
         config = {
             "detector": {"read_noise": "3"},
-            "detector_systematics": {
+            "detector_systematics_switchboard": {
                 "seed": "7", "additive_stateless_dark_current": "True",
                 "shot_noise": "True",
                 "read_noise": "True",
@@ -455,7 +455,10 @@ class TestNoiseEffects:
 
 
 class TestBadPixels:
-    CONFIG = {"detector_systematics": {"seed": "5", "bad_pixels_fraction": "0.3"}}
+    CONFIG = {
+        "detector_systematics_switchboard": {"seed": "5"},
+        "detector_systematics_params": {"bad_pixels_fraction": "0.3"},
+    }
 
     def test_fraction_of_pixels_nan_in_every_array(self):
         frames = _big_frames()
@@ -485,4 +488,6 @@ class TestBadPixels:
 
     def test_rejects_fraction_outside_unit_interval(self):
         with pytest.raises(ValueError):
-            MultiplicativeStatelessBadPixels({"detector_systematics": {"bad_pixels_fraction": "1.5"}})
+            MultiplicativeStatelessBadPixels(
+                {"detector_systematics_params": {"bad_pixels_fraction": "1.5"}}
+            )

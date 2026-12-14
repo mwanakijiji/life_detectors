@@ -136,7 +136,7 @@ def build_observation_detector_title(config: ConfigLike) -> str:
     if dark_current_sweep is not None:
         lines.append(f"dark current sweep = {dark_current_sweep} e-/pix/s")
 
-    read_noise = _config_get(config, "detector", "read_noise")
+    read_noise = _config_get(config, "detector", "read_noise_white_sigma_e")
     if read_noise is not None:
         lines.append(f"read noise = {read_noise} e- rms")
 

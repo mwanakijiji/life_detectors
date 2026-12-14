@@ -1401,7 +1401,7 @@ class TestRunAngles:
         import batch_process  # pylint: disable=import-outside-toplevel
 
         ctx = _angle_ctx(tmp_path, n_cpus=2, start_method="fork")
-        ctx.config["detector_systematics"] = {"reset_each_angle": "False"}
+        ctx.config["detector_systematics_switchboard"] = {"reset_each_angle": "False"}
         with patch.object(batch_process, "_process_one_angle", _touch_angle_file):
             batch_process._run_angles(ctx, np.linspace(0, 360, 4, endpoint=False))
         files = sorted(p.name for p in tmp_path.iterdir())

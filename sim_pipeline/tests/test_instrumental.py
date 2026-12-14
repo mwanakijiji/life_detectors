@@ -1035,10 +1035,8 @@ class TestDetectorEffects:
         hot_map[100:103, 300:302] = 2.0
         mock_getdata.return_value = hot_map
         config = {
-            "detector_systematics": {
-                "hot_pixels": "True",
-                "hot_pixels_2d_file": "/tmp/hot.fits",
-            }
+            "detector_systematics_switchboard": {"hot_pixels": "True"},
+            "detector_systematics_params": {"hot_pixels_2d_file": "/tmp/hot.fits"},
         }
         effects = build_detector_effects(config)
         assert [type(e) for e in effects] == [HotPixelsEffect]
@@ -1112,7 +1110,7 @@ class TestDetectorEffects:
         mock_getdata.return_value = np.zeros((4, 4))
         config = {
             "detector": {"read_noise": "6.0"},
-            "detector_systematics": {
+            "detector_systematics_switchboard": {
                 # listed out of order on purpose; False and unset are off
                 "read_noise": "True",
                 "gain_variability": "yes",
@@ -1121,8 +1119,8 @@ class TestDetectorEffects:
                 "hot_pixels": "1",
                 "additive_stateless_dark_current": "True",
                 "cosmic_rays": "False",
-                "hot_pixels_2d_file": "/tmp/hot.fits",
             },
+            "detector_systematics_params": {"hot_pixels_2d_file": "/tmp/hot.fits"},
         }
         with caplog.at_level("INFO"):
             effects = build_detector_effects(config)
@@ -1137,18 +1135,28 @@ class TestDetectorEffects:
         assert "cosmic_rays" in caplog.text  # listed as off
         assert "noiseless" not in caplog.text
 
+    def test_build_detector_effects_rejects_old_section(self):
+        with pytest.raises(ValueError, match="split in two"):
+            build_detector_effects({"detector_systematics": {"shot_noise": "True"}})
+
+    def test_build_detector_effects_rejects_map_path_in_switchboard(self):
+        with pytest.raises(ValueError, match="detector_systematics_params"):
+            build_detector_effects(
+                {"detector_systematics_switchboard": {"hot_pixels_2d_file": "/tmp/h.fits"}}
+            )
+
     def test_build_detector_effects_rejects_old_enabled_list(self):
         with pytest.raises(ValueError, match="no longer used"):
-            build_detector_effects({"detector_systematics": {"enabled": "hot_pixels"}})
+            build_detector_effects({"detector_systematics_switchboard": {"enabled": "hot_pixels"}})
 
     def test_build_detector_effects_rejects_bad_flag_and_warns_unknown_key(
         self, caplog
     ):
         with pytest.raises(ValueError, match="True or False"):
-            build_detector_effects({"detector_systematics": {"shot_noise": "maybe"}})
+            build_detector_effects({"detector_systematics_switchboard": {"shot_noise": "maybe"}})
         with caplog.at_level("WARNING"):
             build_detector_effects(
-                {"detector_systematics": {"nope": "True", "my_amplitude_e": "5.0"}}
+                {"detector_systematics_switchboard": {"nope": "True", "my_amplitude_e": "5.0"}}
             )
         assert "nope = True: no detector effect is registered" in caplog.text
         # an effect parameter is not mistaken for a misspelt flag
@@ -1582,7 +1590,7 @@ class TestTrueReadouts:
                 "gain": "2.0",
                 "read_noise": "5.0",
             },
-            "detector_systematics": {
+            "detector_systematics_switchboard": {
                 "seed": "11",
                 "additive_stateless_dark_current": "True",
                 "shot_noise": "True",
@@ -1642,7 +1650,7 @@ class TestTrueReadouts:
     ):
         config = {
             "detector": {**detector_geometry_config["detector"], "read_noise": "4.0"},
-            "detector_systematics": {"seed": "3"},
+            "detector_systematics_switchboard": {"seed": "3"},
         }
         effects = [
             AdditiveStatelessDarkCurrent(config),

@@ -90,6 +90,13 @@ def format_effect_maps_name(angle_deg: float, qe: float, fits_channel: str) -> s
     )
 
 
+def format_qe_fits_effects_full_example_name(qe: float) -> str:
+    """Return ``true_readout_effects_full_example_qe_{qe}.fits``: the full-frame true
+    readout and each detector effect's 2D map, one HDU per channel (one per QE run,
+    first angle only)."""
+    return f"true_readout_effects_full_example_qe_{canonical_qe(qe):04.2f}.fits"
+
+
 def format_extracted_cube_name(qe: float, dc_rate: float) -> str:
     """Return ``extracted_cube_qe_{qe}_dc_{dc}.fits`` for one (QE, DC) permutation."""
     return (

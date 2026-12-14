@@ -78,6 +78,7 @@ from modules.utils.helpers.aperture_array import check_baselines
 from modules.utils.helpers.hdf5_io import record_info_at_angle_and_qe
 from modules.utils.helpers.keys import (
     format_angle_qe_fits_readouts_name,
+    format_qe_fits_effects_full_example_name,
     format_qe_fits_full_example_name,
 )
 from modules.utils.helpers.output_dirs import (
@@ -312,14 +313,14 @@ def _run_angles(ctx: _AngleRunContext, angles_deg: np.ndarray) -> None:
     writes its own files, so the order does not matter). A failure in any angle is
     raised here, after the pending angles are cancelled.
 
-    With [detector_systematics] reset_each_angle = False the angles always run
+    With [detector_systematics_switchboard] reset_each_angle = False the angles always run
     serially, so detector-effect state (e.g. persistence) carries from one angle
     into the next.
     """
     n_workers = min(_n_cpus_from_config(ctx.config), len(angles_deg))
     if n_workers > 1 and not reset_each_angle_from_config(ctx.config):
         logger.warning(
-            "[detector_systematics] reset_each_angle = False: running the %d angles "
+            "[detector_systematics_switchboard] reset_each_angle = False: running the %d angles "
             "serially (not on %d workers) so detector-effect state carries over",
             len(angles_deg),
             n_workers,
@@ -418,7 +419,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     instrument_dep_terms.extracted_spectra_adu = {}
     for effect in instrument_dep_terms.detector_effects:
         # ( starts the angle: clears effect state, e.g. persistence history, unless
-        #   [detector_systematics] reset_each_angle = False; re-seeds the effect's
+        #   [detector_systematics_switchboard] reset_each_angle = False; re-seeds the effect's
         #   random streams for this angle; nothing written )
         effect.begin_angle(i_angle)
 
@@ -541,7 +542,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     # ( per channel and readout ([observation] N_int_per_angle): exposes the
     #   detector for t_int_frame (the noiseless dispersed signal), then, once per
     #   [detector] dark-current value, runs every effect switched on in
-    #   [detector_systematics], in signal-chain order: dark charge, systematics,
+    #   [detector_systematics_switchboard], in signal-chain order: dark charge, systematics,
     #   the shot-noise (Poisson) and read-noise (Gaussian) draws, ... (DetectorFrames:
     #   per-component expectations source_e, systematics_e (incl. dark), total_e, and
     #   the realization measured_e; plus time_s / angle_index / readout_index /
@@ -583,6 +584,20 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             ", ".join(FITS_CHANNEL_NAMES.values()),
             os.path.abspath(full_example_file_name),
             size_str,
+        )
+
+        effects_full_example_file_name = (
+            save_dir + format_qe_fits_effects_full_example_name(qe)
+        )
+        # ( the same full frames (first angle only), but what each detector effect
+        #   did: HDUs CH1BR, CH2BR, CH3DK, CH4DK, each (n_slices, n_dc, n_readouts,
+        #   ny, nx), slice 0 the true readout (ADU), then one slice per effect in
+        #   the order applied (header SLICEi, KINDi, BUNITi): multiplicative =
+        #   factor map, additive = change to the recorded frame (ADU) )
+        # FYI out: {int}true_readout_effects_full_example_qe_<qe>.fits;
+        #          log "Wrote full-frame effect maps (true readout + ...) to ..."
+        instrument_dep_terms.write_effect_maps_full_example(
+            effects_full_example_file_name, header_cards=header_cards
         )
 
     readouts_file_name = save_dir + format_angle_qe_fits_readouts_name(
@@ -996,7 +1011,7 @@ def run_single_calculation(
         logger.info("Passing astrophysical flux through telescope aperture...")
         # ( holds the instrument-side state: sources_astroph, prop_dict, the four
         #   OutputChannels (with geometric wavelength bins from [detector] spec_res),
-        #   detector effects (one boolean per effect in [detector_systematics],
+        #   detector effects (one boolean per effect in [detector_systematics_switchboard],
         #   run in signal-chain order) and instrument backgrounds
         #   ([instrument_backgrounds] enabled) )
         # FYI out: "Loaded <effect> map from ..." per file-based effect; log
@@ -1130,6 +1145,7 @@ def run_single_calculation(
             "Detector outputs for QE %.2f under %s:\n"
             "  intermediate (readouts, angle HDF5, ...): %s\n"
             "    full-frame per-source example readouts: %s\n"
+            "    full-frame true readout + effect maps example: %s\n"
             "    per-source readout cutouts, for checking (one per angle): %s\n"
             "    true readout cutouts (one per angle and channel): %s\n"
             "    true readout + effect-map cubes (one per angle and channel): %s\n"
@@ -1141,6 +1157,11 @@ def run_single_calculation(
             output_dir(config, INTERMEDIATE),
             (
                 format_qe_fits_full_example_name(qe)
+                if run_limits["write_full_frame_example"]
+                else "(not written)"
+            ),
+            (
+                format_qe_fits_effects_full_example_name(qe)
                 if run_limits["write_full_frame_example"]
                 else "(not written)"
             ),

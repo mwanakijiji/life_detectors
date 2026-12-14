@@ -11,7 +11,7 @@ import astropy.units as u
 import numpy as np
 
 from ...utils.types import ConfigLike
-from .effects import DetectorFrames, _config_get
+from .effects import DetectorFrames, _config_get, read_noise_white_values_e
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class Detector:
             / u.ph
         )
 
-        read_noise_str = _config_get(config, "detector", "read_noise", "0")
+        read_noise_str = _config_get(config, "detector", "read_noise_white_sigma_e", "0")
         self.read_noise_e_rms = (
             np.fromstring(str(read_noise_str), sep=",") * u.electron / u.pix
         )

@@ -104,7 +104,7 @@ class InstrumentDepTerms:
         self.wavel_solution: WavelSolution | None = None
 
         # Detector effects (dark current, noise and the optional systematics), each
-        # switched on in [detector_systematics], applied in signal-chain order to each
+        # switched on in [detector_systematics_switchboard], applied in signal-chain order to each
         # readout's 2D frames
         self.detector_effects: List[DetectorEffect] = build_detector_effects(config)
 
@@ -241,8 +241,8 @@ class InstrumentDepTerms:
         extraction: {"shot_noise": bool, "read_noise_e": float}."""
         read_noise_e = 0.0
         for effect in self.detector_effects:
-            if effect.name == "read_noise":
-                read_noise_e = float(effect.read_noise_e)
+            if effect.name == "additive_stateless_read_noise_white":
+                read_noise_e = float(effect.read_noise_white_sigma_e)
         return {
             "shot_noise": any(e.name == "shot_noise" for e in self.detector_effects),
             "read_noise_e": read_noise_e,
@@ -277,6 +277,19 @@ class InstrumentDepTerms:
         if cutout:
             self.readouts_file_name = written
         return written
+
+    def write_effect_maps_full_example(
+        self, file_name: str, header_cards: dict | None = None
+    ) -> str:
+        """Stage: write the full-frame true readout and each detector effect's 2D
+        map, one HDU per channel (see readouts.write_effect_maps_full_example);
+        returns the path."""
+        return readouts.write_effect_maps_full_example(
+            self.output_channels,
+            file_name,
+            t_frame=float(self.config["observation"]["t_int_frame"]) * u.second,
+            header_cards=header_cards,
+        )
 
     def write_true_readouts(
         self,
