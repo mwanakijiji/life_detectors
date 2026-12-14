@@ -10,7 +10,7 @@ runs at a fixed place in the signal chain, set by its ``order``:
     order  effect               kind
        10  multiplicative_stateful_aging_pixels         multiplicative (response)            charge generation
        20  additive_stateless_dark_current  additive (dark charge)  (expectations)
-       30  additive_stateless_hot_pixels  additive map
+       30  additive_stateless_hot_pixels  additive (random fixed pixels)
        40  persistence          additive, stateful
        50  shot_noise           Poisson draw of all the charge       -> realization
        60  cosmic_rays          additive map (deposited charge)
@@ -436,16 +436,6 @@ class AdditiveStatelessDarkCurrent(AdditiveEffect):
         return float(frames.dc_rate_e_pix_s) * float(frames.t_frame_s)
 
 
-@register_effect("additive_stateless_hot_pixels")
-class HotPixelsEffect(AdditiveMapEffect):
-    """Hot pixels: static additive map from
-    [detector_systematics_params] hot_pixels_2d_file.
-    """
-
-    order = 30
-    file_key = "hot_pixels_2d_file"
-
-
 @register_effect("additive_stateless_read_pattern")
 class AdditiveStatelessReadPattern(AdditiveEffect):
     """Additive, light-independent: TODO describe the physics. Map from
@@ -688,6 +678,48 @@ class MultiplicativeStatelessBadPixels(MultiplicativeEffect):
             self._masks[key] = np.where(bad, np.nan, 1.0)
         return self._masks[key]
 
+
+@register_effect("additive_stateless_hot_pixels")
+class AdditiveStatelessHotPixels(AdditiveEffect):
+    """
+    Hot pixels: a fixed random fraction [detector_systematics_params]
+    hot_pixels_fraction (0-1) of each channel's pixels gets
+    [detector_systematics_params] hot_pixels_value_e (e-, default 1e5) added in every
+    readout; the other pixels get nothing. Additive, so the charge goes into
+    ``systematics_e`` (and ``measured_e`` if already realized). The hot pixels depend
+    only on the seed and the channel, so they are the same in every readout, angle
+    and dark-current value.
+    """
+
+    # charge generation, after the dark charge (20) and before shot_noise (50), so
+    # the extra charge gets Poisson noise
+    order = 30
+
+    def __init__(self, config: ConfigLike) -> None:
+        super().__init__(config)
+        self.hot_val = float(
+            _config_get(config, PARAMS_SECTION, "hot_pixels_value_e", 1e5)
+        )
+        self.fraction = float(
+            _config_get(config, PARAMS_SECTION, "hot_pixels_fraction", 0.0)
+        )
+        if not 0.0 <= self.fraction <= 1.0:
+            raise ValueError(
+                f"[{PARAMS_SECTION}] hot_pixels_fraction must be in [0, 1]; "
+                f"got {self.fraction}"
+            )
+        self._maps_e: Dict[tuple[str, tuple], np.ndarray] = {}
+
+    def additive_e(self, frames: DetectorFrames, readout_index: int) -> np.ndarray:
+        shape = np.shape(frames.systematics_e)
+        key = (frames.channel_name, shape)
+        if key not in self._maps_e:
+            name_hash = zlib.crc32(f"{self.name}/{frames.channel_name}".encode())
+            rng = np.random.default_rng(np.random.SeedSequence([self.seed, name_hash]))
+            hot = rng.random(shape) < self.fraction
+            # e- added: hot_val in the hot pixels, nothing elsewhere
+            self._maps_e[key] = np.where(hot, self.hot_val, 0.0)
+        return self._maps_e[key]
 
 
 def effect_order_table() -> List[tuple[float, str]]:

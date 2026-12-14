@@ -25,7 +25,7 @@ from modules.core.instrumental.effects import (
     AdditiveStatelessDarkCurrent,
     DetectorEffect,
     DetectorFrames,
-    HotPixelsEffect,
+    BiasEffect,
     MultiplicativeEffect,
     ReadNoiseEffect,
     ShotNoiseEffect,
@@ -1035,12 +1035,12 @@ class TestDetectorEffects:
         hot_map[100:103, 300:302] = 2.0
         mock_getdata.return_value = hot_map
         config = {
-            "detector_systematics_switchboard": {"hot_pixels": "True"},
-            "detector_systematics_params": {"hot_pixels_2d_file": "/tmp/hot.fits"},
+            "detector_systematics_switchboard": {"bias": "True"},
+            "detector_systematics_params": {"dc_2d_file": "/tmp/bias.fits"},
         }
         effects = build_detector_effects(config)
-        assert [type(e) for e in effects] == [HotPixelsEffect]
-        mock_getdata.assert_called_once_with("/tmp/hot.fits")
+        assert [type(e) for e in effects] == [BiasEffect]
+        mock_getdata.assert_called_once_with("/tmp/bias.fits")
 
         frames = det.expose(channel.astroph_signal, 1.0 * u.s)
         star_before = frames.source_e["star"].copy()
@@ -1120,7 +1120,6 @@ class TestDetectorEffects:
                 "additive_stateless_dark_current": "True",
                 "cosmic_rays": "False",
             },
-            "detector_systematics_params": {"hot_pixels_2d_file": "/tmp/hot.fits"},
         }
         with caplog.at_level("INFO"):
             effects = build_detector_effects(config)
@@ -1142,7 +1141,7 @@ class TestDetectorEffects:
     def test_build_detector_effects_rejects_map_path_in_switchboard(self):
         with pytest.raises(ValueError, match="detector_systematics_params"):
             build_detector_effects(
-                {"detector_systematics_switchboard": {"hot_pixels_2d_file": "/tmp/h.fits"}}
+                {"detector_systematics_switchboard": {"dc_2d_file": "/tmp/bias.fits"}}
             )
 
     def test_build_detector_effects_rejects_old_enabled_list(self):
