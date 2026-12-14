@@ -421,7 +421,10 @@ def plot_true_readouts(
         ax.set_ylabel("Detector y (row)")
     for ax in axes.ravel()[len(names) :]:
         ax.set_visible(False)
-    title = "True readout: sum of all ADU contributions (no noise, no dark current yet)"
+    title = (
+        "True readout: the recorded frame (all sources, systematics, dark charge and "
+        "noise draws of the enabled detector effects)"
+    )
     if angle_deg is not None:
         title += f", angle {angle_deg:.2f} deg"
     fig.suptitle(
@@ -432,6 +435,116 @@ def plot_true_readouts(
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     logger.info("Saved plot of the true readouts to %s", out_path)
+
+
+def plot_true_readout_effects(
+    effect_map_files: Dict[str, str],
+    out_path: str,
+    angle_deg: float | None = None,
+    i_dc: int = 0,
+    i_readout: int = 0,
+) -> None:
+    """
+    FYI plot of what each detector effect did, one row per effect (in signal-chain
+    order) and one column per channel, for one readout and dark-current value: the
+    slices i >= 1 of the true_readout_effects_*.fits cubes (readouts.write_effect_maps).
+
+        additive        the change in the recorded frame, ADU, on a linear diverging
+                        scale centred on 0 (shared by the row; +-99.5th percentile of
+                        |map|, so a few hot pixels or cosmic rays do not wash it out)
+        multiplicative  the factor map, centred on 1
+
+    NaN pixels (e.g. bad pixels) are black. Each panel title gives the map's mean
+    and standard deviation (for a noise draw,
+    the std is the rms that was drawn, in ADU). Nothing is written if no effect is
+    switched on.
+
+    Args:
+        effect_map_files: {channel name: path to its true_readout_effects_*.fits}
+        out_path: .png path
+        angle_deg: rotation angle, for the title
+        i_dc, i_readout: which dark-current value and readout to show
+    """
+    from astropy.io import fits
+
+    channels = {}  # {channel: (origin, [(name, kind, unit, (ny, nx) map)])}
+    for channel_name, file_name in effect_map_files.items():
+        with fits.open(file_name) as hdul:
+            header, cube = hdul[0].header, np.asarray(hdul[0].data, dtype=float)
+        if cube.ndim == 4:  # no DC axis
+            cube = cube[:, np.newaxis]
+        slices = [
+            (header[f"SLICE{i}"], header[f"KIND{i}"], header.get(f"BUNIT{i}", ""),
+             cube[i, i_dc, i_readout])
+            for i in range(1, int(header["NSLICE"]))
+        ]
+        channels[channel_name] = ((int(header["Y0"]), int(header["X0"])), slices)
+
+    effect_rows = [(name, kind) for name, kind, _, _ in next(iter(channels.values()))[1]]
+    if not effect_rows:
+        logger.info("No detector effects switched on: no effect-map plot written")
+        return
+
+    # NaN (bad) pixels in black: the scale's centre is already near-white
+    cmap = plt.get_cmap("RdBu_r").copy()
+    cmap.set_bad("k")
+    names = list(channels)
+    n_rows, n_cols = len(effect_rows), len(names)
+    fig, axes = plt.subplots(
+        n_rows, n_cols, figsize=(4.5 * n_cols + 1, 2.4 * n_rows + 1.2), squeeze=False
+    )
+    for row, (effect_name, kind) in enumerate(effect_rows):
+        maps = [channels[name][1][row][3] for name in names]
+        finite = np.concatenate([m[np.isfinite(m)].ravel() for m in maps])
+        if kind == "multiplicative":
+            centre, label = 1.0, "factor"
+        else:
+            centre, label = 0.0, "ADU"
+        lim = np.percentile(np.abs(finite - centre), 99.5) if finite.size else 0.0
+        lim = lim or 1.0  # an all-zero (or constant) map: any symmetric range
+        for col, name in enumerate(names):
+            ax = axes[row, col]
+            image = maps[col]
+            y0, x0 = channels[name][0]
+            n_y, n_x = image.shape
+            im = ax.imshow(
+                image,
+                origin="lower",
+                aspect="auto",
+                extent=[x0, x0 + n_x, y0, y0 + n_y],
+                cmap=cmap,
+                vmin=centre - lim,
+                vmax=centre + lim,
+                interpolation="nearest",
+            )
+            good = image[np.isfinite(image)]
+            stats = (
+                f"mean {good.mean():.3g}, std {good.std():.3g}"
+                if good.size
+                else "all NaN"
+            )
+            n_nan = image.size - good.size
+            if n_nan:
+                stats += f", {n_nan} NaN"
+            ax.set_title(f"{name}: {effect_name} ({kind})\n{stats} {label}", fontsize=9)
+            if row == n_rows - 1:
+                ax.set_xlabel("Detector x (pixel)")
+            if col == 0:
+                ax.set_ylabel("Detector y (row)")
+            fig.colorbar(im, ax=ax, fraction=0.04, pad=0.01, label=label)
+
+    title = "What each detector effect did (signal-chain order, top to bottom)"
+    if angle_deg is not None:
+        title += f", angle {angle_deg:.2f} deg"
+    fig.suptitle(
+        f"{title}, readout {i_readout}, DC index {i_dc}; additive: change in the "
+        "recorded frame (ADU), multiplicative: factor",
+        fontsize=11,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    logger.info("Saved plot of the detector effect maps to %s", out_path)
 
 
 def plot_extracted_column_vs_binned(

@@ -21,6 +21,7 @@ from ...viz.extraction import (
     plot_extracted_column_vs_binned,
     plot_extracted_spectra,
     plot_extraction_profile,
+    plot_true_readout_effects,
     plot_true_readouts,
 )
 from . import aperture, dispersion, effects, readouts, transmission
@@ -325,6 +326,20 @@ class InstrumentDepTerms:
                 fyi_plot_path(
                     self.config,
                     f"true_readout_angle_{canonical_angle_deg(angle_deg):06.2f}"
+                    f"_qe_{canonical_qe(qe):04.2f}.png",
+                ),
+                angle_deg=angle_deg,
+            )
+            # each detector effect's own 2D map (after - before), per channel
+            plot_true_readout_effects(
+                {
+                    name: self.effect_map_file_names[FITS_CHANNEL_NAMES[name]]
+                    for name in self.true_readout_file_names
+                    if FITS_CHANNEL_NAMES[name] in self.effect_map_file_names
+                },
+                fyi_plot_path(
+                    self.config,
+                    f"true_readout_effects_angle_{canonical_angle_deg(angle_deg):06.2f}"
                     f"_qe_{canonical_qe(qe):04.2f}.png",
                 ),
                 angle_deg=angle_deg,

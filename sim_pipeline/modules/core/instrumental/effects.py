@@ -130,7 +130,7 @@ def seed_from_config(config: ConfigLike) -> int | None:
 
 def read_noise_white_values_e(config: ConfigLike) -> np.ndarray:
     """[detector] read_noise_white (e- rms per pixel per readout) as an array."""
-    raw = _config_get(config, "detector", "read_noise_white", "0")
+    raw = _config_get(config, "detector", "read_noise_white_sigma_e", "0")
     return np.atleast_1d(np.fromstring(str(raw), sep=","))
 
 
@@ -439,6 +439,30 @@ class PersistenceEffect(AdditiveEffect):
     def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
         return 0.0
 
+@register_effect("additive_stateless_read_noise_white")
+class AdditiveReadNoiseWhite(AdditiveEffect):
+    """Additive, light-independent: TODO describe the physics."""
+
+    # TODO: its place in the signal chain (order table at the top of effects.py); the
+    # pipeline needs it to switch the effect on.
+    # Placeholder: readout electronics (1/f noise, bias drift, pickup): after one_over_f
+    # (110), before read_noise (120). Charge that should get shot noise goes below 50
+    # (before shot_noise)
+    order = 115
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.amplitude_e = float(
+            _config_get(config, "detector_systematics", "read_noise_white_sigma_e", 0.0)
+        )
+
+    def additive_e(self, frames: DetectorFrames, readout_index: int):
+        rng = self.rng(frames)  # reproducible per (seed, angle, channel, DC value)
+        n_y, n_x = frames.systematics_e.shape
+        sigma_e = self.amplitude_e
+
+        # return the increment this source adds
+        return rng.normal(0.0, sigma_e, size=(n_y, n_x))
 
 # --- realization -----------------------------------------------------------------
 

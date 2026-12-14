@@ -1910,3 +1910,47 @@ class TestTransmissionScreens:
             self._pass(self._screens(), fyi_angle=20.0)
         with pytest.raises(KeyError, match="output_4_dark"):
             self._pass(self._screens(names=(*OUTPUT_SCREEN_NAMES[:3], "yy")))
+
+
+class TestTrueReadoutEffectsPlot:
+    """The FYI plot of each detector effect's 2D map (true_readout_effects_*.png)."""
+
+    @staticmethod
+    def _effects_fits(path, slices):
+        """A minimal effect-map cube: slice 0 the readout, then (name, kind, map)."""
+        shape = (1, 2, 6, 8)  # (n_dc, n_readouts, ny, nx)
+        cube = np.stack([np.ones(shape)] + [np.broadcast_to(m, shape) for _, _, m in slices])
+        hdu = fits.PrimaryHDU(data=cube)
+        hdu.header["NSLICE"] = cube.shape[0]
+        hdu.header["Y0"], hdu.header["X0"] = 10, 20
+        for i, (name, kind) in enumerate(
+            [("true_readout", "true_readout")] + [(n, k) for n, k, _ in slices]
+        ):
+            hdu.header[f"SLICE{i}"] = name
+            hdu.header[f"KIND{i}"] = kind
+        hdu.writeto(path)
+        return str(path)
+
+    def test_writes_one_png_with_additive_and_multiplicative_rows(self, tmp_path):
+        from modules.viz.extraction import plot_true_readout_effects
+
+        rng = np.random.default_rng(0)
+        slices = [
+            ("read_noise_white", "additive", rng.normal(0.0, 2.0, (6, 8))),
+            ("bad_pixels", "multiplicative", np.where(rng.random((6, 8)) < 0.1, np.nan, 1.0)),
+        ]
+        files = {
+            ch: self._effects_fits(tmp_path / f"{ch}.fits", slices)
+            for ch in ("CH3DK", "CH4DK")
+        }
+        out = tmp_path / "effects.png"
+        plot_true_readout_effects(files, str(out), angle_deg=30.0)
+        assert out.exists() and out.stat().st_size > 0
+
+    def test_no_effects_writes_nothing(self, tmp_path):
+        from modules.viz.extraction import plot_true_readout_effects
+
+        files = {"CH3DK": self._effects_fits(tmp_path / "CH3DK.fits", [])}
+        out = tmp_path / "effects.png"
+        plot_true_readout_effects(files, str(out))
+        assert not out.exists()
