@@ -447,7 +447,8 @@ def plot_true_readout_effects(
     """
     FYI plot of what each detector effect did, one row per effect (in signal-chain
     order) and one column per channel, for one readout and dark-current value: the
-    slices i >= 1 of the true_readout_effects_*.fits cubes (readouts.write_effect_maps).
+    effect extensions of the true_readout_effects_*.fits files (readouts.write_effect_maps;
+    older one-cube files are read too, see readouts.read_effect_maps).
 
         additive        the change in the recorded frame, ADU, on a linear diverging
                         scale centred on 0 (shared by the row; +-99.5th percentile of
@@ -465,20 +466,18 @@ def plot_true_readout_effects(
         angle_deg: rotation angle, for the title
         i_dc, i_readout: which dark-current value and readout to show
     """
-    from astropy.io import fits
+    # imported here: the instrumental package imports this module
+    from ..core.instrumental.readouts import read_effect_maps
 
     channels = {}  # {channel: (origin, [(name, kind, unit, (ny, nx) map)])}
     for channel_name, file_name in effect_map_files.items():
-        with fits.open(file_name) as hdul:
-            header, cube = hdul[0].header, np.asarray(hdul[0].data, dtype=float)
-        if cube.ndim == 4:  # no DC axis
-            cube = cube[:, np.newaxis]
-        slices = [
-            (header[f"SLICE{i}"], header[f"KIND{i}"], header.get(f"BUNIT{i}", ""),
-             cube[i, i_dc, i_readout])
-            for i in range(1, int(header["NSLICE"]))
-        ]
-        channels[channel_name] = ((int(header["Y0"]), int(header["X0"])), slices)
+        origin, slices = read_effect_maps(file_name)
+        # skip the true readout (first); keep one readout of one DC value
+        channels[channel_name] = (
+            origin,
+            [(name, kind, unit, data[i_dc, i_readout])
+             for name, kind, unit, data in slices[1:]],
+        )
 
     effect_rows = [(name, kind) for name, kind, _, _ in next(iter(channels.values()))[1]]
     if not effect_rows:

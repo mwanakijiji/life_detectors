@@ -244,56 +244,90 @@ def _effect_maps_cube(
 
 
 _EFFECT_MAPS_COMMENTS = (
-    "Slice 0: the true readout (recorded frames). Slices 1..: each detector "
-    "effect in the order applied (signal chain).",
+    "One image extension per slice, named after it: TRUE_READOUT (the recorded "
+    "frames), then each detector effect in the order applied (signal chain).",
     "Multiplicative: factor map. Additive: change made to the recorded frame "
     "(ADU), e.g. charge added or noise drawn.",
+    "Each extension is (n_dc, n_readouts, ny, nx): numpy axis 0 = DC slice "
+    "(NDC, DC0..), axis 1 = readout.",
 )
 
 
-def _effect_maps_hdu(
+def effect_map_extname(name: str, fits_channel: str | None = None) -> str:
+    """EXTNAME of one effect-map slice: the effect name in upper case (e.g.
+    SHOT_NOISE, TRUE_READOUT), prefixed with the channel (CH3DK_SHOT_NOISE) in the
+    full-frame example file, which holds every channel."""
+    extname = name.upper()
+    return f"{fits_channel}_{extname}" if fits_channel else extname
+
+
+def _effect_maps_hdus(
     output_channel: OutputChannel,
     t_frame: u.Quantity,
     recorded_adu: np.ndarray,
-    hdu_class: type,
     cutout: bool = True,
-) -> tuple[fits.PrimaryHDU | fits.ImageHDU, list[str], list[str]]:
+    prefix_channel: bool = False,
+) -> tuple[list[fits.ImageHDU], list[str], list[str]]:
     """
-    One channel's effect-map cube as an HDU of hdu_class (PrimaryHDU or ImageHDU):
-    (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout (ADU) and slice
-    i >= 1 the i-th detector effect's 2D map, cut out around the trace if cutout.
-    Header: EFFMAPS, CHANNEL, TFRAME, NSLICE, NREAD, NDC/DC0.., SLICEi/KINDi/BUNITi
-    and the geometry cards. Returns (hdu, effect names, effect kinds).
+    One channel's true readout and detector-effect maps as image HDUs, one per
+    slice: TRUE_READOUT (ADU) first, then each detector effect's 2D map in the order
+    applied (EXTNAME = the effect name in upper case; prefixed with the FITS channel
+    name, e.g. CH3DK_SHOT_NOISE, if prefix_channel). Each is (n_dc, n_readouts,
+    ny, nx), cut out around the trace if cutout. Header of each: EFFECT (the effect
+    name as registered, or true_readout), KIND, BUNIT, EFFORDER (0 for the true
+    readout, then 1, 2, ... in the order applied), EFFMAPS, CHANNEL, TFRAME, NREAD,
+    NDC/DC0.. and the geometry cards. Returns (hdus, effect names, effect kinds).
     """
     names, kinds, maps = _effect_maps_cube(output_channel)
-    cube = np.concatenate([np.asarray(recorded_adu)[np.newaxis], maps])
-    cube, cards = _cutout_and_cards(output_channel, cube, cutout)
     fits_channel = FITS_CHANNEL_NAMES[output_channel.name]
-    if hdu_class is fits.PrimaryHDU:
-        hdu = fits.PrimaryHDU(data=cube)
-    else:
-        hdu = hdu_class(data=cube, name=fits_channel)
-    header = hdu.header
-    header[EFFECT_MAPS_KEY] = (True, "True readout + each detector effect's 2D map")
-    header["CHANNEL"] = (fits_channel, "Output channel")
-    header["TFRAME"] = (t_frame.to_value(u.s), "Integration time of one frame [s]")
-    header["NSLICE"] = (cube.shape[0], "Slices (first numpy axis): readout + effects")
-    header["NREAD"] = (cube.shape[2], "Number of readouts (numpy axis 2)")
-    for key, val in _dc_cards(_dc_rates_of_frames(_frames_by_dc(output_channel))).items():
-        header[key] = val
-    slices = [(TRUE_READOUT_SLICE, TRUE_READOUT_SLICE)] + list(zip(names, kinds))
-    for i, (name, kind) in enumerate(slices):
-        header[f"SLICE{i}"] = (name, f"Slice {i}: true readout or effect name")
-        header[f"KIND{i}"] = (kind, f"Slice {i}: true_readout/additive/multiplicative")
-        header[f"BUNIT{i}"] = (
-            "dimensionless" if kind == "multiplicative" else "adu",
-            f"Slice {i} unit",
+    dc_cards = _dc_cards(_dc_rates_of_frames(_frames_by_dc(output_channel)))
+    slices = [(TRUE_READOUT_SLICE, TRUE_READOUT_SLICE, np.asarray(recorded_adu))]
+    slices += [(name, kind, maps[i]) for i, (name, kind) in enumerate(zip(names, kinds))]
+
+    hdus = []
+    for order, (name, kind, data) in enumerate(slices):
+        data, cards = _cutout_and_cards(output_channel, data, cutout)
+        hdu = fits.ImageHDU(
+            data=data,
+            name=effect_map_extname(name, fits_channel if prefix_channel else None),
         )
-    for key, val in cards.items():
+        header = hdu.header
+        header["EFFECT"] = (name, "Effect name")
+        header["KIND"] = (kind, "true_readout/additive/multiplicative")
+        header["BUNIT"] = (
+            "dimensionless" if kind == "multiplicative" else "adu",
+            "Unit of the data",
+        )
+        header["EFFORDER"] = (order, "0: true readout; 1, 2, ...: order applied")
+        header[EFFECT_MAPS_KEY] = (True, "True readout or a detector effect's 2D map")
+        header["CHANNEL"] = (fits_channel, "Output channel")
+        header["TFRAME"] = (t_frame.to_value(u.s), "Integration time of one frame [s]")
+        header["NREAD"] = (data.shape[1], "Number of readouts (numpy axis 1)")
+        for key, val in dc_cards.items():
+            header[key] = val
+        for key, val in cards.items():
+            header[key] = val
+        hdus.append(hdu)
+    return hdus, names, kinds
+
+
+def _effect_maps_primary(
+    t_frame: u.Quantity, header_cards: dict | None, contents: list[str]
+) -> fits.PrimaryHDU:
+    """Empty PRIMARY of an effect-map file: EFFMAPS, TFRAME, header_cards and a
+    list of the extensions (EXT1, EXT2, ... = their EXTNAMEs, in file order)."""
+    primary = fits.PrimaryHDU()
+    header = primary.header
+    header[EFFECT_MAPS_KEY] = (True, "True readout + each detector effect's 2D map")
+    header["TFRAME"] = (t_frame.to_value(u.s), "Integration time of one frame [s]")
+    for key, val in (header_cards or {}).items():
         header[key] = val
+    header["NEXTEND"] = (len(contents), "Number of image extensions")
+    for i, extname in enumerate(contents, start=1):
+        header[f"EXT{i}"] = (extname, f"Extension {i}")
     for comment in _EFFECT_MAPS_COMMENTS:
         header["COMMENT"] = comment
-    return hdu, names, kinds
+    return primary
 
 
 def write_effect_maps(
@@ -305,30 +339,34 @@ def write_effect_maps(
     cutout: bool = True,
 ) -> str:
     """
-    Write one channel's effect-map FITS cube: PRIMARY (n_slices, n_dc, n_readouts,
-    ny, nx), slice 0 the true readout (ADU, the same frames as the true-readout
-    FITS) and slice i >= 1 what the i-th detector effect did, in the order applied:
+    Write one channel's effect-map FITS: an empty PRIMARY (EFFMAPS, TFRAME, the
+    header_cards and EXT1, EXT2, ... listing the extensions), then one image
+    extension per slice, named after it (open one in DS9 as file.fits[SHOT_NOISE]):
 
-        multiplicative  its factor map (dimensionless)
-        additive        the change it made to the recorded frame, ADU: the charge
-                        or offset it added, or the noise it drew (shot_noise: the
-                        Poisson realization minus the expected charge)
+        TRUE_READOUT    the recorded frames (ADU), the same as the true-readout FITS
+        <EFFECT NAME>   what that detector effect did, one extension per effect in
+                        the order applied:
+                          multiplicative  its factor map (dimensionless)
+                          additive        the change it made to the recorded frame,
+                                          ADU: the charge or offset it added, or the
+                                          noise it drew (shot_noise: the Poisson
+                                          realization minus the expected charge)
 
-    Header: NSLICE, and per slice i SLICEi (true_readout or the effect name), KINDi
-    (true_readout, additive or multiplicative) and BUNITi (adu or dimensionless);
-    plus NDC, DC0.., the cutout geometry, CHANNEL, TFRAME, NREAD and header_cards.
+    Each extension is (n_dc, n_readouts, ny, nx), with EFFECT (the effect's name),
+    KIND, BUNIT, EFFORDER, NDC, DC0.., the cutout geometry, CHANNEL, TFRAME and
+    NREAD in its header. Read it back with read_effect_maps.
 
     recorded_adu: (n_dc, n_readouts, ny, nx) the channel's recorded frames (full
     frame; cut out here like the true readout).
     """
-    hdu, names, kinds = _effect_maps_hdu(
-        output_channel, t_frame, recorded_adu, fits.PrimaryHDU, cutout=cutout
+    hdus, names, kinds = _effect_maps_hdus(
+        output_channel, t_frame, recorded_adu, cutout=cutout
     )
+    primary = _effect_maps_primary(t_frame, header_cards, [h.name for h in hdus])
     fits_channel = FITS_CHANNEL_NAMES[output_channel.name]
-    for key, val in (header_cards or {}).items():
-        hdu.header[key] = val
+    primary.header["CHANNEL"] = (fits_channel, "Output channel")
     Path(file_name).parent.mkdir(parents=True, exist_ok=True)
-    hdu.writeto(file_name, overwrite=True)
+    fits.HDUList([primary] + hdus).writeto(file_name, overwrite=True)
     logger.info(
         "Wrote effect maps (%s: true readout + %s) to %s",
         fits_channel,
@@ -347,51 +385,88 @@ def write_effect_maps_full_example(
 ) -> str:
     """
     Write one full-frame FITS file of every channel's true readout and detector-effect
-    maps, in the style of the full-frame per-source example: an empty PRIMARY (TFRAME,
-    EFFMAPS and header_cards, e.g. ANGLE, QE), then one image HDU per output channel
-    (EXTNAME = CH1BR, CH2BR, CH3DK or CH4DK) holding (n_slices, n_dc, n_readouts,
-    ny, nx) on the full detector: slice 0 the true readout (ADU), slice i >= 1 what
-    the i-th detector effect did, in the order applied (multiplicative: factor map;
-    additive: change to the recorded frame, ADU). The same slices as the per-channel
-    true_readout_effects_angle_* cutouts (see write_effect_maps).
+    maps: an empty PRIMARY (TFRAME, EFFMAPS, header_cards, e.g. ANGLE, QE, and EXT1,
+    EXT2, ... listing the extensions), then, for each output channel in turn, one
+    image extension per slice, named <CHANNEL>_<SLICE> (e.g. CH3DK_TRUE_READOUT,
+    CH3DK_SHOT_NOISE): the same slices as the per-channel true_readout_effects_angle_*
+    cutouts (see write_effect_maps), on the full detector.
     """
-    primary = fits.PrimaryHDU()
-    primary.header["TFRAME"] = (
-        t_frame.to_value(u.s),
-        "Integration time of one frame [s]",
-    )
-    primary.header[EFFECT_MAPS_KEY] = (
-        True,
-        "True readout + each detector effect's 2D map",
-    )
-    primary.header["COMMENT"] = (
-        "Full frame. One HDU per output channel: slice 0 the true readout, then "
-        "each detector effect's 2D map."
-    )
-    for key, val in (header_cards or {}).items():
-        primary.header[key] = val
-
-    hdus = [primary]
+    hdus = []
     described = []
     for output_channel in output_channels.values():
         recorded_adu, _, _ = _recorded_cube_adu(output_channel)
-        hdu, names, kinds = _effect_maps_hdu(
-            output_channel, t_frame, recorded_adu, fits.ImageHDU, cutout=False
+        channel_hdus, names, kinds = _effect_maps_hdus(
+            output_channel, t_frame, recorded_adu, cutout=False, prefix_channel=True
         )
-        hdus.append(hdu)
+        hdus.extend(channel_hdus)
         described.append(
-            f"{hdu.name}: "
+            f"{FITS_CHANNEL_NAMES[output_channel.name]}: "
             + (", ".join(f"{n} ({k})" for n, k in zip(names, kinds)) or "no effects")
         )
+    primary = _effect_maps_primary(t_frame, header_cards, [h.name for h in hdus])
+    primary.header["COMMENT"] = (
+        "Full frame. Extensions named <CHANNEL>_<SLICE>, e.g. CH3DK_SHOT_NOISE."
+    )
 
     Path(file_name).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList(hdus).writeto(file_name, overwrite=True)
+    fits.HDUList([primary] + hdus).writeto(file_name, overwrite=True)
     logger.info(
         "Wrote full-frame effect maps (true readout + %s) to %s",
         "; ".join(described),
         file_name,
     )
     return file_name
+
+
+def read_effect_maps(
+    file_name: str, fits_channel: str | None = None
+) -> tuple[tuple[int, int], list[tuple[str, str, str, np.ndarray]]]:
+    """
+    Read an effect-map FITS written by write_effect_maps (or, with fits_channel,
+    e.g. "CH3DK", one channel of write_effect_maps_full_example). Also reads the
+    older layout (one PRIMARY cube, (n_slices, n_dc, n_readouts, ny, nx), with
+    NSLICE and SLICEi/KINDi/BUNITi cards).
+
+    Returns ((Y0, X0) of the cutout on the full frame, [(name, kind, unit, data)])
+    in file order: the true readout first (name true_readout), then each effect in
+    the order applied; data is (n_dc, n_readouts, ny, nx) (a missing DC axis is
+    added).
+    """
+
+    def with_dc_axis(data):
+        data = np.asarray(data, dtype=float)
+        return data[np.newaxis] if data.ndim == 3 else data
+
+    with fits.open(file_name) as hdul:
+        primary = hdul[0].header
+        if "NSLICE" in primary:  # older layout: one cube, slices on the first axis
+            cube = np.asarray(hdul[0].data, dtype=float)
+            slices = [
+                (primary[f"SLICE{i}"], primary[f"KIND{i}"],
+                 primary.get(f"BUNIT{i}", ""), with_dc_axis(cube[i]))
+                for i in range(int(primary["NSLICE"]))
+            ]
+            return (int(primary.get("Y0", 0)), int(primary.get("X0", 0))), slices
+
+        slices, origin = [], (0, 0)
+        for hdu in hdul[1:]:
+            header = hdu.header
+            if not header.get(EFFECT_MAPS_KEY) or "EFFECT" not in header:
+                continue
+            if fits_channel is not None and header.get("CHANNEL") != fits_channel:
+                continue
+            if not slices:
+                origin = (int(header.get("Y0", 0)), int(header.get("X0", 0)))
+            slices.append(
+                (header["EFFECT"], header["KIND"], header.get("BUNIT", ""),
+                 with_dc_axis(hdu.data))
+            )
+    if not slices:
+        raise ValueError(
+            f"No effect maps in {file_name}"
+            + (f" for channel {fits_channel}" if fits_channel else "")
+        )
+    return origin, slices
 
 
 def write_true_readouts(
@@ -424,8 +499,8 @@ def write_true_readouts(
         EXPECTED  the same, noiseless (the expected total; for checking)
 
     With effects_file_name_for_channel (FITS channel name -> path), also writes
-    each channel's effect-map cube alongside (write_effect_maps: slice 0 the true
-    readout, then each effect's 2D map).
+    each channel's effect maps alongside (write_effect_maps: one named extension
+    each for the true readout and every effect's 2D map).
 
     Returns {channel name: path written} (of the true readouts).
     """

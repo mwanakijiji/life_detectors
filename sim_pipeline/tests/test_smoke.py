@@ -194,12 +194,12 @@ def test_smoke_run_writes_small_cubes_quickly(tmp_path, reads_per_angle):
     effect_maps = sorted(intermediate.glob("true_readout_effects_angle_*_CH*.fits"))
     assert len(effect_maps) == 4 * n_angles
     with fits.open(effect_maps[0]) as hdul, fits.open(true_readouts[0]) as true_hdul:
-        header = hdul[0].header
-        assert [header[f"SLICE{i}"] for i in range(header["NSLICE"])] == [
+        # one named extension per slice: the true readout, then each effect
+        assert [hdu.header["EFFECT"] for hdu in hdul[1:]] == [
             "true_readout", "additive_stateless_dark_current", "shot_noise",
             "read_noise",
         ]
-        np.testing.assert_array_equal(hdul[0].data[0], true_hdul[0].data)
+        np.testing.assert_array_equal(hdul["TRUE_READOUT"].data, true_hdul[0].data)
     # S/N cube: the empirical S/N (a stub, NaN for now) and the analytic check
     s2n_cube = read_s2n_cube_hdf5(out_dir / OUTPUT_SUBDIRS[SNR] / "qe_0.60_s2n_cube.hdf5")
     assert np.all(np.isnan(s2n_cube.snr))

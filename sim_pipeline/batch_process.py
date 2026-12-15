@@ -609,11 +609,12 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             save_dir + format_qe_fits_effects_full_example_name(qe, angle_deg)
         )
         # ( full frames at every [tasks] effects_full_example_every_n_angles-th angle
-        #   (0, N, 2N, ...), what each detector effect did: HDUs CH1BR, CH2BR, CH3DK, CH4DK,
-        #   each (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout
-        #   (ADU), then one slice per effect in the order applied (header SLICEi,
-        #   KINDi, BUNITi): multiplicative = factor map, additive = change to the
-        #   recorded frame (ADU) )
+        #   (0, N, 2N, ...), what each detector effect did: one image extension per
+        #   channel and slice, named <CHANNEL>_<SLICE> (e.g. CH3DK_TRUE_READOUT, the
+        #   recorded frames in ADU, then CH3DK_SHOT_NOISE, ... per effect in the
+        #   order applied), each (n_dc, n_readouts, ny, nx), header EFFECT, KIND,
+        #   BUNIT, EFFORDER: multiplicative = factor map, additive = change to the
+        #   recorded frame (ADU); PRIMARY empty, EXT1.. listing the extensions )
         # FYI out: {int}true_readout_effects_full_example_qe_<qe>_angle_<angle>.fits;
         #          log "Wrote full-frame effect maps (true readout + ...) to ..."
         instrument_dep_terms.write_effect_maps_full_example(
@@ -645,11 +646,12 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
     #   recorded frames, and EXPECTED (the same, noiseless); header TRUERDT = True,
     #   NOISY, NDC, DC0.., same Y0/X0 geometry as the per-source file )
     # FYI out: {int}true_readout_angle_<angle>_qe_<qe>_<CH1BR|CH2BR|CH3DK|CH4DK>.fits;
-    #          {int}true_readout_effects_angle_<angle>_qe_<qe>_<channel>.fits: PRIMARY
-    #          (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout (ADU),
-    #          then one slice per detector effect in the order applied (header SLICEi
-    #          = name, KINDi = additive / multiplicative, BUNITi): multiplicative =
-    #          factor map, additive = change to the recorded frame (ADU);
+    #          {int}true_readout_effects_angle_<angle>_qe_<qe>_<channel>.fits: empty
+    #          PRIMARY (EXT1.. listing the extensions), then one image extension per
+    #          slice, named after it: TRUE_READOUT (ADU), then each detector effect in
+    #          the order applied (e.g. SHOT_NOISE), each (n_dc, n_readouts, ny, nx),
+    #          header EFFECT, KIND (additive / multiplicative), BUNIT, EFFORDER:
+    #          multiplicative = factor map, additive = change to the recorded frame (ADU);
     #          log "Wrote effect maps (<channel>: true readout + ...) to ...";
     #          log "Wrote true readout (<channel>) to ...";
     #          plot only: {fyi}<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png
@@ -1168,7 +1170,7 @@ def run_single_calculation(
             "    full-frame true readout + effect maps examples: %s\n"
             "    per-source readout cutouts, for checking (one per angle): %s\n"
             "    true readout cutouts (one per angle and channel): %s\n"
-            "    true readout + effect-map cubes (one per angle and channel): %s\n"
+            "    true readout + effect maps (one per angle and channel; one extension per effect): %s\n"
             "  counts-vs-time products (cubes, 2D plots): %s\n"
             "    extracted-spectra cubes: %s\n"
             "    binned photoelectron cubes (wavelength, time, channel): %s",

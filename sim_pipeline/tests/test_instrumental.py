@@ -36,6 +36,7 @@ from modules.core.instrumental.pipeline import InstrumentDepTerms
 from modules.core.instrumental.readouts import (
     extract_spectra_from_readouts,
     gaussian_trace_profile,
+    read_effect_maps,
     write_detector_readouts,
     write_true_readouts,
 )
@@ -1124,11 +1125,11 @@ class TestDetectorEffects:
         with caplog.at_level("INFO"):
             effects = build_detector_effects(config)
         assert [e.name for e in effects] == [
-            "additive_stateless_dark_current",
             "hot_pixels",
             "additive_stateful_persistence",
             "shot_noise",
             "multiplicative_stateful_gain_variability",
+            "additive_stateless_dark_current",
             "read_noise",
         ]
         assert "cosmic_rays" in caplog.text  # listed as off
@@ -1644,7 +1645,7 @@ class TestTrueReadouts:
             channel.extracted_error_adu.value, sigma, rtol=0.2
         )
 
-    def test_effect_maps_cube_has_true_readout_then_each_effect(
+    def test_effect_maps_have_true_readout_then_each_effect_by_name(
         self, detector_geometry_config, tmp_path
     ):
         config = {
@@ -1675,19 +1676,37 @@ class TestTrueReadouts:
         assert set(effect_files) == {"CH1BR", "CH2BR", "CH3DK", "CH4DK"}
         with fits.open(true_files["output_3_dark"]) as hdul:
             true_readout = np.asarray(hdul[0].data)
-        with fits.open(effect_files["CH3DK"]) as hdul:
-            header, cube = hdul[0].header, np.asarray(hdul[0].data)
         names = ["true_readout", "toy_ramp", "additive_stateless_dark_current",
                  "toy_half_gain",
                  "shot_noise", "read_noise"]
         kinds = ["true_readout", "additive", "additive", "multiplicative",
                  "additive", "additive"]
-        assert header["NSLICE"] == len(names)
-        assert [header[f"SLICE{i}"] for i in range(len(names))] == names
-        assert [header[f"KIND{i}"] for i in range(len(names))] == kinds
-        assert header["BUNIT3"] == "dimensionless" and header["BUNIT2"] == "adu"
-        assert header["ANGLE"] == 30.0 and header["NDC"] == 2
-        # (n_slices, n_dc, n_readouts, ny, nx) on the true readout's cutout
+        with fits.open(effect_files["CH3DK"]) as hdul:
+            primary = hdul[0].header
+            # an empty PRIMARY listing the extensions, then one named extension per slice
+            assert hdul[0].data is None
+            assert primary["ANGLE"] == 30.0 and primary["CHANNEL"] == "CH3DK"
+            assert [hdu.name for hdu in hdul[1:]] == [n.upper() for n in names]
+            assert [primary[f"EXT{i}"] for i in range(1, len(names) + 1)] == [
+                n.upper() for n in names
+            ]
+            headers = [hdu.header for hdu in hdul[1:]]
+            assert [h["EFFECT"] for h in headers] == names
+            assert [h["KIND"] for h in headers] == kinds
+            assert [h["EFFORDER"] for h in headers] == list(range(len(names)))
+            assert headers[3]["BUNIT"] == "dimensionless" and headers[2]["BUNIT"] == "adu"
+            assert all(h["NDC"] == 2 and h["CHANNEL"] == "CH3DK" for h in headers)
+            # by name, as in DS9's file.fits[SHOT_NOISE]
+            np.testing.assert_array_equal(
+                hdul["SHOT_NOISE"].data, hdul[1 + names.index("shot_noise")].data
+            )
+            cube = np.stack([np.asarray(hdu.data) for hdu in hdul[1:]])
+        # read back the same way, whatever the layout
+        origin, slices = read_effect_maps(effect_files["CH3DK"])
+        assert [s[0] for s in slices] == names
+        np.testing.assert_array_equal(np.stack([s[3] for s in slices]), cube)
+        assert origin == (headers[0]["Y0"], headers[0]["X0"])
+        # each (n_dc, n_readouts, ny, nx) on the true readout's cutout
         assert cube.shape == (len(names),) + true_readout.shape
         np.testing.assert_array_equal(cube[0], true_readout)
         gain = 2.0
@@ -1952,6 +1971,35 @@ class TestTrueReadoutEffectsPlot:
         }
         out = tmp_path / "effects.png"
         plot_true_readout_effects(files, str(out), angle_deg=30.0)
+        assert out.exists() and out.stat().st_size > 0
+
+    @staticmethod
+    def _effects_fits_named(path, slices):
+        """The same, in the current layout: one named extension per slice."""
+        shape = (1, 2, 6, 8)
+        hdus = [fits.PrimaryHDU()]
+        hdus[0].header["EFFMAPS"] = True
+        for i, (name, kind, data) in enumerate(
+            [("true_readout", "true_readout", np.ones(shape))] + list(slices)
+        ):
+            hdu = fits.ImageHDU(data=np.broadcast_to(data, shape).copy(), name=name.upper())
+            hdu.header.update(EFFMAPS=True, EFFECT=name, KIND=kind, EFFORDER=i, Y0=10, X0=20)
+            hdus.append(hdu)
+        fits.HDUList(hdus).writeto(path)
+        return str(path)
+
+    def test_reads_the_named_extension_layout(self, tmp_path):
+        from modules.viz.extraction import plot_true_readout_effects
+
+        slices = [("read_noise_white", "additive", np.full((6, 8), 2.0))]
+        files = {"CH3DK": self._effects_fits_named(tmp_path / "CH3DK.fits", slices)}
+        origin, read = read_effect_maps(files["CH3DK"])
+        assert origin == (10, 20)
+        assert [(n, k) for n, k, _, _ in read] == [
+            ("true_readout", "true_readout"), ("read_noise_white", "additive")
+        ]
+        out = tmp_path / "effects.png"
+        plot_true_readout_effects(files, str(out))
         assert out.exists() and out.stat().st_size > 0
 
     def test_no_effects_writes_nothing(self, tmp_path):

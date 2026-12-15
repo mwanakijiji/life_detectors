@@ -53,8 +53,8 @@ def frames_from_perfect_readout(
     the file and is left None.
 
     Note: the file holds the noiseless per-component frames *after* the
-    expectation-changing effects of that run (e.g. additive_stateless_dark_current,
-    additive_stateless_hot_pixels); the
+    expectation-changing effects of that run (e.g. additive_stateless_hot_pixels;
+    additive_stateless_dark_current too, which runs late in the chain); the
     noise draws are not in it.
     """
     with fits.open(fits_path) as hdul:

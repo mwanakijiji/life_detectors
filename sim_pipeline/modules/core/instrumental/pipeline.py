@@ -282,7 +282,8 @@ class InstrumentDepTerms:
         self, file_name: str, header_cards: dict | None = None
     ) -> str:
         """Stage: write the full-frame true readout and each detector effect's 2D
-        map, one HDU per channel (see readouts.write_effect_maps_full_example);
+        map, one HDU per channel and slice, e.g. CH3DK_SHOT_NOISE (see
+        readouts.write_effect_maps_full_example);
         returns the path."""
         return readouts.write_effect_maps_full_example(
             self.output_channels,
@@ -303,9 +304,10 @@ class InstrumentDepTerms:
         the systematics and the dark charge, with the noise draws; one slice per
         dark-current value) to its own cutout FITS in intermediate/,
         true_readout_angle_<angle>_qe_<qe>_<CHANNEL>.fits; the extraction then also
-        extracts these. Alongside, writes each channel's effect-map cube,
-        true_readout_effects_angle_<angle>_qe_<qe>_<CHANNEL>.fits (slice 0 the true
-        readout, then each detector effect's 2D map; see readouts.write_effect_maps). With plot=True, also writes the FYI plot
+        extracts these. Alongside, writes each channel's effect maps,
+        true_readout_effects_angle_<angle>_qe_<qe>_<CHANNEL>.fits (one named image
+        extension each for the true readout, TRUE_READOUT, and every detector
+        effect's 2D map, e.g. SHOT_NOISE; see readouts.write_effect_maps). With plot=True, also writes the FYI plot
         fyi_plots/<YYYYMMDDHHMMSS>_true_readout_angle_<angle>_qe_<qe>.png.
 
         Returns {channel name: path}.

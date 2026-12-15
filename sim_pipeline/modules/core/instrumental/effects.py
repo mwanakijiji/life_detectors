@@ -9,7 +9,7 @@ runs at a fixed place in the signal chain, set by its ``order``:
 
     order  effect               kind
        10  multiplicative_stateful_aging_pixels         multiplicative (response)            charge generation
-       20  additive_stateless_dark_current  additive (dark charge)  (expectations)
+                                                                         (expectations)
        30  additive_stateless_hot_pixels  additive (random fixed pixels)
        40  additive_stateful_persistence  additive (decaying copies of previous readouts)
        50  shot_noise           Poisson draw of all the charge       -> realization
@@ -18,7 +18,8 @@ runs at a fixed place in the signal chain, set by its ``order``:
        80  multiplicative_stateful_gain_variability  multiplicative (bounded random walk)
        90  bias                 additive map                         readout
       100  read_pattern         additive map
-      110  one_over_f           additive
+      110  additive_stateful_oneoverf  additive (1/f offsets: whole array + readout channels)
+      115  additive_stateless_dark_current  additive (dark pedestal + its Poisson draw)
       120  additive_stateless_read_noise_white  additive Gaussian draw, zero mean
       130  multiplicative_stateless_bad_pixels  multiplicative (NaN mask)
 
@@ -424,16 +425,48 @@ class AgingPixelsEffect(MultiplicativeEffect):
 @register_effect("additive_stateless_dark_current")
 class AdditiveStatelessDarkCurrent(AdditiveEffect):
     """
-    Dark charge: frames.dc_rate_e_pix_s * frames.t_frame_s e-/pix in every pixel,
-    added to ``systematics_e`` (the dark-current value is one of [detector]
-    dark_current, set on the frames by the stage). Its Poisson noise comes from
-    shot_noise.
+    Dark charge: the pedestal frames.dc_rate_e_pix_s * frames.t_frame_s e-/pix (the
+    dark-current value is one of [detector] dark_current, set on the frames by the
+    stage) and, if [detector_systematics_params] dark_current_noise (default True),
+    its noise: one independent Poisson draw per pixel with that mean (dark electrons
+    arrive as a Poisson process). False: the noiseless pedestal in every pixel.
+
+    It runs after shot_noise (order 50), so shot_noise does not see the dark charge
+    and the dark noise is drawn only here (no double counting). The pedestal is the
+    expectation, so it goes into ``systematics_e``; the noise (draw - pedestal) goes
+    only into the realized frame ``measured_e`` (started here if shot_noise is off),
+    so the expected frames stay noiseless, as with shot_noise. The effect map is the
+    whole draw (pedestal + noise). Being after gain_variability (80) and persistence
+    (40), the dark charge is not scaled by the gain and leaves no persistence.
     """
 
-    order = 20
+    order = 115
+
+    def __init__(self, config: ConfigLike) -> None:
+        super().__init__(config)
+        raw = _config_get(config, PARAMS_SECTION, "dark_current_noise", "True")
+        try:
+            self.noise = _parse_flag(raw, "dark_current_noise")
+        except ValueError:
+            raise ValueError(
+                f"[{PARAMS_SECTION}] dark_current_noise must be True or False; got {raw!r}"
+            ) from None
 
     def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
+        """The expected dark charge (pedestal), e-/pix."""
         return float(frames.dc_rate_e_pix_s) * float(frames.t_frame_s)
+
+    def apply(self, frames: DetectorFrames, readout_index: int) -> None:
+        dc_e = self.additive_e(frames, readout_index)
+        super().apply(frames, readout_index)  # pedestal: systematics_e (+ measured_e)
+        if not self.noise:
+            return
+        # its noise: a Poisson draw with mean dc_e in each pixel (variance dc_e, so
+        # the noise rms is sqrt(dc_e)), minus the pedestal already added
+        rng = self.rng(frames)  # reproducible per (seed, angle, channel, DC value)
+        draw_e = rng.poisson(dc_e, size=frames.systematics_e.shape).astype(float)
+        measured = frames.realize()
+        frames.measured_e = measured + (draw_e - dc_e)
 
 
 @register_effect("additive_stateless_read_pattern")
@@ -739,16 +772,134 @@ class ReadPatternEffect(AdditiveMapEffect):
     file_key = "read_pattern_2d_file"
 
 
-@register_effect("one_over_f")
-class OneOverFNoiseEffect(AdditiveEffect):
-    """Additive, light-independent: will add correlated noise. Placeholder: adds
+@register_effect("additive_stateful_oneoverf")
+class AdditiveStatefulOneOverf(AdditiveEffect):
+    """Additive, light-independent, with memory: 1/f (flicker) noise as slowly
+    wandering offsets, one common to the whole array and one per readout channel.
+
+    The array is split into [detector_systematics_params] oneoverf_n_readout_channels
+    equal stripes of columns (the readout channels). Each readout, every pixel gets
+        common offset (rms oneoverf_sigma_e)
+        + its readout channel's own offset (rms oneoverf_readout_channel_sigma_e),
+    the readout channels' offsets being independent of each other and of the common one.
+
+    Each offset is a sum of Ornstein-Uhlenbeck (damped random walk) processes, one per
+    decade of timescale from t_frame up to oneoverf_timescale (s), each with the same
+    variance. Each process has a Lorentzian power spectrum; equal variance per decade
+    adds up to a ~1/f spectrum between 1/oneoverf_timescale and 1/t_frame (white below
+    that band, 1/f^2 above it). If oneoverf_timescale <= t_frame there is a single
+    process, and the offsets are close to white from one readout to the next.
+
+    The offsets are sampled once per readout (readouts back to back, t_frame apart).
+    The processes' state carries over from one readout to the next, per output
+    channel and dark-current value, and starts from a random draw of the stationary
+    distribution (no ramp-up) at the first readout, and again at each angle if
+    reset_each_angle. Only the output channels in oneoverf_channels (comma-separated,
+    pipeline or FITS names; default output_4_dark) get the noise; the others get
     nothing.
+
+    NB: the stripes are cut from the columns of the frames this effect is given; for
+    a cutout these are not the full detector's columns.
     """
 
+    # readout stage, after the realization: it is read noise, so it gets no shot noise
+    # of its own
     order = 110
 
-    def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
-        return 0.0
+    illum_history_length = 0  # doesn't depend on the light: no previous frames needed
+
+    def __init__(self, config: ConfigLike) -> None:
+        # imported here: channels imports detector, which imports this module
+        from .channels import FITS_CHANNEL_NAMES
+
+        super().__init__(config)
+        self.timescale_s = float(
+            _config_get(config, PARAMS_SECTION, "oneoverf_timescale", 0.0)
+        )
+        self.sigma_e = float(_config_get(config, PARAMS_SECTION, "oneoverf_sigma_e", 0.0))
+        self.channel_sigma_e = float(
+            _config_get(config, PARAMS_SECTION, "oneoverf_readout_channel_sigma_e", 0.0)
+        )
+        self.n_readout_channels = int(
+            _config_get(config, PARAMS_SECTION, "oneoverf_n_readout_channels", 1)
+        )
+        if self.timescale_s <= 0:
+            raise ValueError("oneoverf_timescale must be > 0")
+        if self.sigma_e < 0 or self.channel_sigma_e < 0:
+            raise ValueError(
+                "oneoverf_sigma_e and oneoverf_readout_channel_sigma_e must be >= 0"
+            )
+        if self.n_readout_channels < 1:
+            raise ValueError("oneoverf_n_readout_channels must be >= 1")
+
+        # the output channels that get the noise (FITS names such as CH4DK translated)
+        fits_to_name = {fits: name for name, fits in FITS_CHANNEL_NAMES.items()}
+        raw = _config_get(config, PARAMS_SECTION, "oneoverf_channels", "output_4_dark")
+        self.channels = {
+            fits_to_name.get(ch.strip(), ch.strip())
+            for ch in str(raw).split(",")
+            if ch.strip()
+        }
+        unknown = self.channels - set(FITS_CHANNEL_NAMES)
+        if unknown:
+            raise ValueError(
+                f"oneoverf_channels: unknown channel(s) {sorted(unknown)}; "
+                f"use {list(FITS_CHANNEL_NAMES)} or {list(FITS_CHANNEL_NAMES.values())}"
+            )
+
+        # each process's current value (e-), per (output channel, dark-current value):
+        # array (1 + n_readout_channels, n_timescales); row 0 is the common offset
+        self._state: Dict[tuple[str, int], np.ndarray] = {}
+
+    def reset(self) -> None:
+        """Forget the processes' values (they restart from a fresh random draw)."""
+        self._state.clear()
+
+    def timescales_s(self, t_frame_s: float) -> np.ndarray:
+        """One timescale per decade from t_frame to oneoverf_timescale (at least one)."""
+        t_min = min(t_frame_s, self.timescale_s)
+        n = max(1, int(np.ceil(np.log10(self.timescale_s / t_min))) + 1)
+        return np.geomspace(t_min, self.timescale_s, n)
+
+    def additive_e(self, frames: DetectorFrames, readout_index: int):
+        if frames.channel_name not in self.channels:
+            return 0.0  # this output channel has no 1/f noise
+
+        rng = self.rng(frames)  # reproducible per (seed, angle, channel, DC value)
+        key = self.state_key(frames)
+        t_frame = float(frames.t_frame_s)
+        taus = self.timescales_s(t_frame)
+        # rms of each process: equal variance per timescale; row 0 common, the rest
+        # one row per readout channel
+        sigma_rows = np.array(
+            [self.sigma_e] + [self.channel_sigma_e] * self.n_readout_channels
+        )
+        sigma_each = (sigma_rows / np.sqrt(len(taus)))[:, None]  # (rows, 1)
+        shape = (1 + self.n_readout_channels, len(taus))
+
+        x = self._state.get(key)
+        if x is None:
+            # first readout: start in the stationary state (no ramp-up)
+            x = sigma_each * rng.standard_normal(shape)
+        else:
+            # exact OU step over one readout: decay toward 0, plus fresh noise that
+            # keeps the variance at sigma_each^2
+            decay = np.exp(-t_frame / taus)[None, :]  # (1, n_timescales)
+            x = decay * x + sigma_each * np.sqrt(1.0 - decay**2) * rng.standard_normal(
+                shape
+            )
+        self._state[key] = x
+
+        offsets_e = x.sum(axis=1)  # (1 + n_readout_channels,): common, then each channel
+        ny, nx = frames.systematics_e.shape
+        # readout channel of each column: equal stripes (the last ones one column
+        # narrower if nx doesn't divide)
+        col_channel = np.repeat(
+            np.arange(self.n_readout_channels),
+            [len(s) for s in np.array_split(np.arange(nx), self.n_readout_channels)],
+        )
+        row_e = offsets_e[0] + offsets_e[1:][col_channel]  # (nx,)
+        return np.broadcast_to(row_e, (ny, nx)).copy()
 
 
 @register_effect("additive_stateless_read_noise_white")
@@ -823,8 +974,7 @@ class AdditiveStatelessHotPixels(AdditiveEffect):
     and dark-current value.
     """
 
-    # charge generation, after the dark charge (20) and before shot_noise (50), so
-    # the extra charge gets Poisson noise
+    # charge generation, before shot_noise (50), so the extra charge gets Poisson noise
     order = 30
 
     def __init__(self, config: ConfigLike) -> None:

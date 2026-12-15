@@ -16,6 +16,7 @@ from modules.core.instrumental.effect_testbench import (
 from modules.core.instrumental.effects import (
     EFFECT_REGISTRY,
     AdditiveEffect,
+    AdditiveStatefulOneOverf,
     AdditiveStatefulPersistence,
     AdditiveStatelessDarkCurrent,
     MultiplicativeStatelessBadPixels,
@@ -32,6 +33,7 @@ from modules.core.instrumental.effects import (
 from modules.core.instrumental.readouts import write_detector_readouts
 
 SEEDED = {"detector_systematics_switchboard": {"seed": "123"}}
+DARK_NO_NOISE = {**SEEDED, "detector_systematics_params": {"dark_current_noise": "False"}}
 NO_RESET = {"detector_systematics_switchboard": {"seed": "123", "reset_each_angle": "False"}}
 
 
@@ -188,26 +190,30 @@ class TestRegistry:
     def test_builtin_names_still_registered(self):
         for name in (
             "additive_stateful_persistence", "multiplicative_stateful_gain_variability",
-            "one_over_f",
-            "transfer_function",
-            "aging_pixels", "cosmic_rays", "hot_pixels", "read_pattern", "bias",
-            "additive_stateless_dark_current", "shot_noise", "read_noise",
+            "additive_stateful_oneoverf",
+            "ipc_transfer",
+            "multiplicative_stateful_aging_pixels", "cosmic_rays", "additive_stateless_cosmic_rays",
+            "additive_stateless_hot_pixels", "read_pattern", "additive_stateless_read_pattern",
+            "bias", "additive_stateless_dark_current", "shot_noise",
+            "additive_stateless_read_noise_white", "multiplicative_stateless_bad_pixels",
         ):
             assert EFFECT_REGISTRY[name].name == name
 
     def test_signal_chain_order(self):
         names = [name for _, name in effect_order_table()]
         assert names == [
-            "aging_pixels", "additive_stateless_dark_current", "hot_pixels",
-            "additive_stateful_persistence", "shot_noise",
-            "cosmic_rays", "transfer_function",
+            "multiplicative_stateful_aging_pixels",
+            "additive_stateless_hot_pixels", "additive_stateful_persistence", "shot_noise",
+            "additive_stateless_cosmic_rays", "cosmic_rays", "ipc_transfer",
             "multiplicative_stateful_gain_variability", "bias",
-            "read_pattern", "one_over_f", "read_noise",
+            "read_pattern", "additive_stateful_oneoverf", "additive_stateless_dark_current",
+            "additive_stateless_read_pattern",
+            "additive_stateless_read_noise_white",
             "multiplicative_stateless_bad_pixels",
         ]
 
     @pytest.mark.parametrize(
-        "name", ["one_over_f", "aging_pixels"]
+        "name", ["multiplicative_stateful_aging_pixels", "ipc_transfer"]
     )
     def test_placeholders_are_no_ops(self, name):
         effect = EFFECT_REGISTRY[name](SEEDED)
@@ -369,16 +375,44 @@ def _big_frames(level_e=400.0, shape=(200, 200), dc_index=0, t_frame_s=10.0, dc=
 
 
 class TestNoiseEffects:
-    def test_dark_current_adds_expected_dark_charge_to_systematics(self):
+    def test_dark_current_without_noise_adds_only_the_pedestal(self):
         frames = _big_frames(dc=0.3, t_frame_s=10.0)
-        AdditiveStatelessDarkCurrent(SEEDED).apply(frames, 0)
+        AdditiveStatelessDarkCurrent(DARK_NO_NOISE).apply(frames, 0)
         assert np.allclose(frames.systematics_e, 3.0)
         assert np.allclose(frames.source_e["star"], 400.0)  # sources untouched
-        assert frames.measured_e is None  # no draw: dark noise comes from shot noise
+        assert frames.measured_e is None  # no draw
+
+    def test_dark_current_noise_is_poisson_in_the_measured_frame_only(self):
+        frames = _big_frames(level_e=0.0, dc=50.0, t_frame_s=10.0)  # 500 e-/pix
+        effect = AdditiveStatelessDarkCurrent(SEEDED)
+        assert effect.noise  # default on
+        effect.begin_angle(0)
+        effect.apply(frames, 0)
+        # the expectation holds just the pedestal
+        assert np.allclose(frames.systematics_e, 500.0)
+        dark = frames.measured_e
+        assert np.all(dark == np.round(dark))  # whole electrons
+        assert dark.mean() == pytest.approx(500.0, rel=0.01)
+        assert dark.var() == pytest.approx(500.0, rel=0.05)
+
+    def test_dark_current_noise_adds_to_an_already_realized_frame(self):
+        frames = _big_frames(level_e=0.0, dc=50.0, t_frame_s=10.0)
+        frames.measured_e = np.full(frames.systematics_e.shape, 7.0)
+        effect = AdditiveStatelessDarkCurrent(SEEDED)
+        effect.begin_angle(0)
+        effect.apply(frames, 0)
+        assert (frames.measured_e - 7.0).mean() == pytest.approx(500.0, rel=0.01)
+        assert frames.measured_e.var() == pytest.approx(500.0, rel=0.05)
+
+    def test_dark_current_noise_flag_must_be_boolean(self):
+        with pytest.raises(ValueError, match="dark_current_noise"):
+            AdditiveStatelessDarkCurrent(
+                {"detector_systematics_params": {"dark_current_noise": "maybe"}}
+            )
 
     def test_shot_noise_is_poisson_of_all_expected_charge(self):
         frames = _big_frames(level_e=400.0, dc=10.0, t_frame_s=10.0)
-        AdditiveStatelessDarkCurrent(SEEDED).apply(frames, 0)  # + 100 e- of dark
+        AdditiveStatelessDarkCurrent(DARK_NO_NOISE).apply(frames, 0)  # + 100 e- of dark
         sources_in = {k: v.copy() for k, v in frames.source_e.items()}
         systematics_in = frames.systematics_e.copy()
         effect = ShotNoiseEffect(SEEDED)
@@ -616,5 +650,99 @@ class TestPersistence:
         }
         report = check_effect_io(
             AdditiveStatefulPersistence(self.CONFIG), frames, kind="additive"
+        )
+        assert all(report.values())
+
+
+class TestOneOverF:
+    CONFIG = {
+        "detector_systematics_switchboard": {"seed": "5"},
+        "detector_systematics_params": {
+            "oneoverf_timescale": "1000.0",
+            "oneoverf_sigma_e": "50.0",
+            "oneoverf_readout_channel_sigma_e": "20.0",
+            "oneoverf_n_readout_channels": "4",
+            "oneoverf_channels": "CH4DK",
+        },
+    }
+
+    def _offsets(self, effect, n_readouts, nx=8, channel_name="output_4_dark"):
+        """(n_readouts, nx) column offsets the effect adds, one readout after another."""
+        effect.begin_angle(0)
+        out = []
+        for i in range(n_readouts):
+            frames = _big_frames(level_e=0.0, shape=(3, nx))
+            frames.channel_name = channel_name
+            frames.readout_index = i
+            added = effect.additive_e(frames, i)
+            out.append(np.broadcast_to(added, (3, nx))[0].copy())
+        return np.array(out)
+
+    def test_only_the_listed_channels(self):
+        effect = AdditiveStatefulOneOverf(self.CONFIG)
+        assert effect.channels == {"output_4_dark"}
+        assert np.all(self._offsets(effect, 3, channel_name="output_3_dark") == 0.0)
+        assert np.any(self._offsets(effect, 3) != 0.0)
+
+    def test_constant_along_rows_and_within_each_readout_channel(self):
+        effect = AdditiveStatefulOneOverf(self.CONFIG)
+        effect.begin_angle(0)
+        frames = _big_frames(level_e=0.0, shape=(5, 10))
+        frames.channel_name = "output_4_dark"
+        added = effect.additive_e(frames, 0)
+        assert np.all(added == added[:1])  # same in every row
+        # 10 columns in 4 stripes: 3, 3, 2, 2
+        for cols in ([0, 1, 2], [3, 4, 5], [6, 7], [8, 9]):
+            assert np.all(added[:, cols] == added[:, cols[:1]])
+        assert len(np.unique(added[0])) == 4
+
+    def test_rms_and_one_over_f_spectrum(self):
+        effect = AdditiveStatefulOneOverf(self.CONFIG)
+        offsets = self._offsets(effect, 20000, nx=4)  # one column per readout channel
+        # common + own: rms sqrt(50^2 + 20^2); two channels differ by sqrt(2) x 20
+        np.testing.assert_allclose(offsets.std(axis=0), np.hypot(50.0, 20.0), rtol=0.15)
+        diff = offsets[:, 0] - offsets[:, 1]
+        np.testing.assert_allclose(diff.std(), np.sqrt(2) * 20.0, rtol=0.15)
+        # power spectrum ~ 1/f between the timescales (t_frame = 10 s, 1000 s)
+        series = offsets.mean(axis=1)
+        f = np.fft.rfftfreq(len(series), 10.0)[1:]
+        power = np.abs(np.fft.rfft(series - series.mean()))[1:] ** 2
+        band = (f > 3 / (2 * np.pi * 1000.0)) & (f < 1 / (2 * np.pi * 10.0) / 3)
+        slope = np.polyfit(np.log(f[band]), np.log(power[band]), 1)[0]
+        assert -1.3 < slope < -0.7
+
+    def test_state_carries_over_unless_reset(self):
+        for reset, carried in (("True", False), ("False", True)):
+            config = dict(
+                self.CONFIG,
+                detector_systematics_switchboard={"seed": "5", "reset_each_angle": reset},
+            )
+            effect = AdditiveStatefulOneOverf(config)
+            self._offsets(effect, 2)  # angle 0
+            state = effect._state[("output_4_dark", 0)].copy()
+            effect.begin_angle(1)
+            if carried:
+                np.testing.assert_array_equal(effect._state[("output_4_dark", 0)], state)
+            else:
+                assert not effect._state
+
+    def test_rejects_bad_parameters(self):
+        for key, value in (
+            ("oneoverf_timescale", "0"),
+            ("oneoverf_sigma_e", "-1"),
+            ("oneoverf_n_readout_channels", "0"),
+            ("oneoverf_channels", "CH9XX"),
+        ):
+            params = dict(self.CONFIG["detector_systematics_params"], **{key: value})
+            with pytest.raises(ValueError, match=key):
+                AdditiveStatefulOneOverf({"detector_systematics_params": params})
+
+    def test_passes_the_io_contract(self):
+        frames = {
+            name: synthetic_frames(n_readouts=8, channel_name=name, seed=i)
+            for i, name in enumerate(["output_3_dark", "output_4_dark"])
+        }
+        report = check_effect_io(
+            AdditiveStatefulOneOverf(self.CONFIG), frames, kind="additive"
         )
         assert all(report.values())
