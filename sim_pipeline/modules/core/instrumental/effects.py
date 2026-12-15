@@ -576,14 +576,23 @@ class ShotNoiseEffect(DetectorEffect):
     Shot noise: the recorded charge is a Poisson draw of the expected charge in each
     pixel (every source and the systematics charge so far, dark charge included;
     negative expectations count as zero). Sets ``measured_e``; the per-component
-    expectations are left as they are.
+    expectations are left as they are, so the sources and the systematics stay
+    separate and the noise lives only in ``measured_e`` (the noise alone is
+    ``measured_e - total_e``). Developed in
+    dev_notebooks/systematics_stubs/dev_realization_stateless_shot_noise.ipynb.
     """
 
+    # the realization: charge generation (10-40) comes before it, so that charge gets
+    # shot noise; effects from 60 on act on the realized frame
     order = 50
 
     def apply(self, frames: DetectorFrames, readout_index: int) -> None:
-        expected = np.clip(frames.recorded_e, 0.0, None)
-        frames.measured_e = self.rng(frames).poisson(expected).astype(float)
+        rng = self.rng(frames)  # reproducible per (seed, angle, channel, DC value)
+        # recorded_e: the expected frame, or an earlier realization if one exists
+        expected_e = np.clip(frames.recorded_e, 0.0, None)
+        # sets the recorded frame in place (apply returns None); the Poisson mean is
+        # the expected charge (sources + systematics so far, dark included)
+        frames.measured_e = rng.poisson(expected_e).astype(float)
 
 
 @register_effect("cosmic_rays")

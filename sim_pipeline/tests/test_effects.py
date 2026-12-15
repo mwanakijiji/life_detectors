@@ -379,9 +379,15 @@ class TestNoiseEffects:
     def test_shot_noise_is_poisson_of_all_expected_charge(self):
         frames = _big_frames(level_e=400.0, dc=10.0, t_frame_s=10.0)
         AdditiveStatelessDarkCurrent(SEEDED).apply(frames, 0)  # + 100 e- of dark
+        sources_in = {k: v.copy() for k, v in frames.source_e.items()}
+        systematics_in = frames.systematics_e.copy()
         effect = ShotNoiseEffect(SEEDED)
         effect.begin_angle(0)
         effect.apply(frames, 0)
+        # sky and systematics stay separate: the noise goes only into measured_e
+        for name, arr in sources_in.items():
+            assert np.array_equal(frames.source_e[name], arr)
+        assert np.array_equal(frames.systematics_e, systematics_in)
         measured = frames.measured_e
         assert measured.dtype == float
         assert np.all(measured == np.round(measured))  # whole electrons
