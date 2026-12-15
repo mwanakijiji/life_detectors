@@ -11,11 +11,11 @@ runs at a fixed place in the signal chain, set by its ``order``:
        10  multiplicative_stateful_aging_pixels         multiplicative (response)            charge generation
        20  additive_stateless_dark_current  additive (dark charge)  (expectations)
        30  additive_stateless_hot_pixels  additive (random fixed pixels)
-       40  persistence          additive, stateful
+       40  additive_stateful_persistence  additive (decaying copies of previous readouts)
        50  shot_noise           Poisson draw of all the charge       -> realization
        60  cosmic_rays          additive map (deposited charge)
        70  ipc_transfer    redistributes charge (IPC)
-       80  gain_variability     multiplicative
+       80  multiplicative_stateful_gain_variability  multiplicative (bounded random walk)
        90  bias                 additive map                         readout
       100  read_pattern         additive map
       110  one_over_f           additive
@@ -522,17 +522,50 @@ class AdditiveStatelessCosmicRays(AdditiveEffect):
         return image
 
 
-@register_effect("persistence")
-class PersistenceEffect(AdditiveEffect):
-    """Light-dependent, additive: will add charge left over from the previous
-    readouts (``self.history(frames)``). Placeholder: adds nothing.
+@register_effect("additive_stateful_persistence")
+class AdditiveStatefulPersistence(AdditiveEffect):
+    """
+    Persistence: charge trapped in earlier readouts is released in later ones. Each
+    of the last ``illum_history_length`` readouts contributes
+    [detector_systematics_params] persistence_fraction x its total_e x
+    exp(-lag t_frame / persistence_tau_s), where lag = 1 is the previous readout.
+    The history is per channel and dark-current value, and holds each frame as it
+    reached this effect (without the persistence it added itself). Light-dependent
+    and stateful: the first readout of an angle gets nothing if reset_each_angle,
+    else it sees the end of the previous angle.
     """
 
+    # charge released before the Poisson draw (shot_noise, 50), so it gets shot noise
     order = 40
-    illum_history_length = 1
 
-    def additive_e(self, frames: DetectorFrames, readout_index: int) -> float:
-        return 0.0
+    illum_history_length = 5  # previous readouts kept per channel (None: all)
+
+    def __init__(self, config: ConfigLike) -> None:
+        super().__init__(config)
+        self.fraction = float(
+            _config_get(config, PARAMS_SECTION, "persistence_fraction", 0.0)
+        )
+        self.tau_s = float(_config_get(config, PARAMS_SECTION, "persistence_tau_s", 1.0))
+        if self.fraction < 0:
+            raise ValueError("persistence_fraction must be >= 0")
+        if self.tau_s <= 0:
+            raise ValueError("persistence_tau_s must be > 0")
+
+    def additive_e(self, frames: DetectorFrames, readout_index: int) -> np.ndarray:
+        persist_e = np.zeros(np.shape(frames.systematics_e))
+        # most recent first: lag 1 is the previous readout
+        for lag, total_prev_e in enumerate(reversed(self.history(frames)), start=1):
+            # charge released now from what readout -lag deposited
+            persist_e += (
+                self.fraction
+                * total_prev_e
+                * np.exp(-lag * float(frames.t_frame_s) / self.tau_s)
+            )
+
+        # this just to make persistence obvious on detector
+        persist_e = np.roll(persist_e, (20,30), axis=(0,1))
+
+        return persist_e
 
 # --- realization -----------------------------------------------------------------
 
@@ -577,14 +610,104 @@ class TransferFunctionEffect(DetectorEffect):
         pass
 
 
-@register_effect("gain_variability")
-class GainVariabilityEffect(MultiplicativeEffect):
-    """Multiplicative: will scale every array. Placeholder: factor 1."""
+@register_effect("multiplicative_stateful_gain_variability")
+class MultiplicativeStatefulGainVariability(MultiplicativeEffect):
+    """
+    Gain variability: the gain of each channel takes random steps. The steps come at
+    random times (a Poisson process, on average one every [detector_systematics_params]
+    gain_variability_timescale_sec), and each adds +/- gain_variability_step_frac of the
+    original gain (1), up or down with equal probability; the gain then holds until the
+    next step. The walk is bounded: the gain stays within 1 +/- max_gain_dev_frac (0.3,
+    hardcoded), and a step that would leave that range stops at its edge. One gain
+    per channel (the same for every pixel). Only the channels in
+    [detector_systematics_params] gain_variability_channels (comma-separated, e.g.
+    output_4_dark or CH4DK; default output_4_dark) vary; every other channel gets a
+    factor of 1. The factor of a readout is the gain averaged over the readout's
+    integration time, so steps partway through a readout count for the fraction of
+    the readout after them.
 
+    Stateful (the gain carries from one readout to the next, per channel and
+    dark-current value), but not light-dependent (no illumination history). The gain
+    starts at 1 at the first readout, and again at each angle if reset_each_angle.
+    """
+
+    # after the realization (shot_noise, 50): a gain scales the recorded charge,
+    # noise included
     order = 80
 
+    # the gain stays within 1 +/- this fraction of the original gain
+    max_gain_dev_frac = 0.3
+
+    illum_history_length = 0  # needs no previous frames, only its own gain state
+
+    def __init__(self, config: ConfigLike) -> None:
+        # imported here: channels imports detector, which imports this module
+        from .channels import FITS_CHANNEL_NAMES
+
+        super().__init__(config)
+        self.tau_s = float(
+            _config_get(config, PARAMS_SECTION, "gain_variability_timescale_sec", 0.01)
+        )
+        # each step adds +/- gain_variability_step_frac of the original gain
+        self.step_frac = float(
+            _config_get(config, PARAMS_SECTION, "gain_variability_step_frac", 0.0)
+        )
+        if self.tau_s <= 0:
+            raise ValueError("gain_variability_timescale_sec must be > 0")
+        if not 0.0 <= self.step_frac < 1.0:
+            raise ValueError("gain_variability_step_frac must be in [0, 1)")
+        # the channels whose gain varies (pipeline names; FITS names such as CH4DK
+        # are translated)
+        fits_to_name = {fits: name for name, fits in FITS_CHANNEL_NAMES.items()}
+        raw = _config_get(
+            config, PARAMS_SECTION, "gain_variability_channels", "output_4_dark"
+        )
+        self.channels = {
+            fits_to_name.get(ch.strip(), ch.strip())
+            for ch in str(raw).split(",")
+            if ch.strip()
+        }
+        unknown = self.channels - set(FITS_CHANNEL_NAMES)
+        if unknown:
+            raise ValueError(
+                f"gain_variability_channels: unknown channel(s) {sorted(unknown)}; "
+                f"use {list(FITS_CHANNEL_NAMES)} or {list(FITS_CHANNEL_NAMES.values())}"
+            )
+        # the gain at the end of the last readout, per (channel, dark-current value)
+        self._gain: Dict[tuple[str, int], float] = {}
+
+    def reset(self) -> None:
+        self._gain.clear()
+
     def factor(self, frames: DetectorFrames, readout_index: int) -> float:
-        return 1.0
+        if frames.channel_name not in self.channels:
+            return 1.0  # this channel's gain does not vary
+
+        rng = self.rng(frames)  # reproducible per (seed, angle, channel, DC value)
+        key = self.state_key(frames)
+        gain = self._gain.get(key, 1.0)
+        t_frame = float(frames.t_frame_s)
+
+        # steps during this readout: how many, when (s after its start), which way
+        n_steps = rng.poisson(t_frame / self.tau_s)
+        t_steps = np.sort(rng.uniform(0.0, t_frame, n_steps))
+        signs = rng.choice([-1.0, 1.0], n_steps)
+
+        # bounded random walk: each step adds +/- step_frac of the original gain, and
+        # the gain is clipped to 1 +/- max_gain_dev_frac after every step
+        low, high = 1.0 - self.max_gain_dev_frac, 1.0 + self.max_gain_dev_frac
+        gains = [gain]
+        for sign in signs:
+            gains.append(float(np.clip(gains[-1] + sign * self.step_frac, low, high)))
+        gains = np.array(gains)
+
+        # gain averaged over the readout: each value weighted by how long it held
+        edges = np.concatenate([[0.0], t_steps, [t_frame]])
+        mean_gain = np.sum(gains * np.diff(edges)) / t_frame if t_frame > 0 else gain
+
+        self._gain[key] = gains[-1]  # carried into the next readout
+        return float(mean_gain)
+
 
 
 # --- readout ---------------------------------------------------------------------

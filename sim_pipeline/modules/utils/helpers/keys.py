@@ -65,11 +65,14 @@ def format_angle_qe_fits_readouts_name(angle_deg: float, qe: float) -> str:
     )
 
 
-def format_qe_fits_full_example_name(qe: float) -> str:
-    """Return ``perfect_astro_sig_readout_full_example_qe_{qe}.fits`` (one full-frame
-    per-source example per QE run).
+def format_qe_fits_full_example_name(qe: float, angle_deg: float) -> str:
+    """Return ``perfect_astro_sig_readout_full_example_qe_{qe}_angle_{angle}.fits``
+    (one full-frame per-source example per QE run, at the first angle).
     """
-    return f"{PERFECT_READOUT_PREFIX}full_example_qe_{canonical_qe(qe):04.2f}.fits"
+    return (
+        f"{PERFECT_READOUT_PREFIX}full_example_qe_{canonical_qe(qe):04.2f}"
+        f"_angle_{canonical_angle_deg(angle_deg):06.2f}.fits"
+    )
 
 
 def format_true_readout_name(angle_deg: float, qe: float, fits_channel: str) -> str:
@@ -90,11 +93,14 @@ def format_effect_maps_name(angle_deg: float, qe: float, fits_channel: str) -> s
     )
 
 
-def format_qe_fits_effects_full_example_name(qe: float) -> str:
-    """Return ``true_readout_effects_full_example_qe_{qe}.fits``: the full-frame true
-    readout and each detector effect's 2D map, one HDU per channel (one per QE run,
-    first angle only)."""
-    return f"true_readout_effects_full_example_qe_{canonical_qe(qe):04.2f}.fits"
+def format_qe_fits_effects_full_example_name(qe: float, angle_deg: float) -> str:
+    """Return ``true_readout_effects_full_example_qe_{qe}_angle_{angle}.fits``: the
+    full-frame true readout and each detector effect's 2D map, one HDU per channel
+    (one per QE run and every EFFECTS_FULL_EXAMPLE_EVERY_N_ANGLES-th angle)."""
+    return (
+        f"true_readout_effects_full_example_qe_{canonical_qe(qe):04.2f}"
+        f"_angle_{canonical_angle_deg(angle_deg):06.2f}.fits"
+    )
 
 
 def format_extracted_cube_name(qe: float, dc_rate: float) -> str:

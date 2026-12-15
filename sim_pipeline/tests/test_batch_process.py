@@ -1019,7 +1019,7 @@ class TestRunSingleCalculation:
         ]
         # one full-frame example (first angle only), plus a cutout at every angle
         assert written == [
-            (save_dir + "perfect_astro_sig_readout_full_example_qe_0.70.fits", False),
+            (save_dir + "perfect_astro_sig_readout_full_example_qe_0.70_angle_000.00.fits", False),
             (save_dir + "perfect_astro_sig_readout_angle_000.00_qe_0.70.fits", True),
             (save_dir + "perfect_astro_sig_readout_angle_180.00_qe_0.70.fits", True),
         ]

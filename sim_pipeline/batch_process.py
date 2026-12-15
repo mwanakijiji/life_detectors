@@ -108,6 +108,16 @@ from modules.viz.time_series import (
 # Module-level logger so it's available everywhere in this file
 logger = logging.getLogger(__name__)
 
+
+
+def _effects_full_example_every_n_angles(config) -> int:
+    """[tasks] effects_full_example_every_n_angles: the full-frame true readout +
+    effect maps example is written at angles 0, N, 2N, ... (default 10; 0: never)."""
+    n = config.getint("tasks", "effects_full_example_every_n_angles", fallback=10)
+    if n < 0:
+        raise ValueError("[tasks] effects_full_example_every_n_angles must be >= 0")
+    return n
+
 from modules import peek  # noqa: F401  (debug helper, for use at ipdb breakpoints)
 
 def _new_run_root_if_generating(
@@ -553,11 +563,14 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
 
     # write the detector readouts to FITS (one HDU per output channel):
     # a cutout around the spectral trace at every angle, plus one full-frame
-    # example (unless switched off, e.g. in smoke-test mode)
+    # per-source example (first angle) and full-frame effect maps (every
+    # [tasks] effects_full_example_every_n_angles-th angle), unless switched off (e.g. smoke tests)
     save_dir = output_dir(config, INTERMEDIATE)
     header_cards = {"ANGLE": float(angle_deg), "QE": float(qe)}
     if i_angle == 0 and run_limits["write_full_frame_example"]:
-        full_example_file_name = save_dir + format_qe_fits_full_example_name(qe)
+        full_example_file_name = save_dir + format_qe_fits_full_example_name(
+            qe, angle_deg
+        )
         logger.info(
             "Writing full-frame example readouts to %s ...",
             full_example_file_name,
@@ -566,7 +579,7 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
         #   CH2BR, CH3DK, CH4DK, each (n_dc, n_components, n_readouts, ny, nx)
         #   noiseless expectations in ADU; header NDC, DC0.., COMP0.., GAIN,
         #   TFRAME, ANGLE, QE )
-        # FYI out: {int}perfect_astro_sig_readout_full_example_qe_<qe>.fits;
+        # FYI out: {int}perfect_astro_sig_readout_full_example_qe_<qe>_angle_<angle>.fits;
         #          log "Wrote detector readouts to ..." (+ size, below)
         instrument_dep_terms.write_detector_readouts(
             full_example_file_name, header_cards=header_cards, cutout=False
@@ -586,15 +599,22 @@ def _process_one_angle(ctx: _AngleRunContext, i_angle: int, angle_deg: float) ->
             size_str,
         )
 
+    every_n_angles = _effects_full_example_every_n_angles(config)
+    if (
+        every_n_angles > 0
+        and i_angle % every_n_angles == 0
+        and run_limits["write_full_frame_example"]
+    ):
         effects_full_example_file_name = (
-            save_dir + format_qe_fits_effects_full_example_name(qe)
+            save_dir + format_qe_fits_effects_full_example_name(qe, angle_deg)
         )
-        # ( the same full frames (first angle only), but what each detector effect
-        #   did: HDUs CH1BR, CH2BR, CH3DK, CH4DK, each (n_slices, n_dc, n_readouts,
-        #   ny, nx), slice 0 the true readout (ADU), then one slice per effect in
-        #   the order applied (header SLICEi, KINDi, BUNITi): multiplicative =
-        #   factor map, additive = change to the recorded frame (ADU) )
-        # FYI out: {int}true_readout_effects_full_example_qe_<qe>.fits;
+        # ( full frames at every [tasks] effects_full_example_every_n_angles-th angle
+        #   (0, N, 2N, ...), what each detector effect did: HDUs CH1BR, CH2BR, CH3DK, CH4DK,
+        #   each (n_slices, n_dc, n_readouts, ny, nx), slice 0 the true readout
+        #   (ADU), then one slice per effect in the order applied (header SLICEi,
+        #   KINDi, BUNITi): multiplicative = factor map, additive = change to the
+        #   recorded frame (ADU) )
+        # FYI out: {int}true_readout_effects_full_example_qe_<qe>_angle_<angle>.fits;
         #          log "Wrote full-frame effect maps (true readout + ...) to ..."
         instrument_dep_terms.write_effect_maps_full_example(
             effects_full_example_file_name, header_cards=header_cards
@@ -1145,7 +1165,7 @@ def run_single_calculation(
             "Detector outputs for QE %.2f under %s:\n"
             "  intermediate (readouts, angle HDF5, ...): %s\n"
             "    full-frame per-source example readouts: %s\n"
-            "    full-frame true readout + effect maps example: %s\n"
+            "    full-frame true readout + effect maps examples: %s\n"
             "    per-source readout cutouts, for checking (one per angle): %s\n"
             "    true readout cutouts (one per angle and channel): %s\n"
             "    true readout + effect-map cubes (one per angle and channel): %s\n"
@@ -1156,13 +1176,15 @@ def run_single_calculation(
             os.path.abspath(run_root),
             output_dir(config, INTERMEDIATE),
             (
-                format_qe_fits_full_example_name(qe)
+                format_qe_fits_full_example_name(qe, angles_deg[0])
                 if run_limits["write_full_frame_example"]
                 else "(not written)"
             ),
             (
-                format_qe_fits_effects_full_example_name(qe)
+                f"true_readout_effects_full_example_qe_{qe:04.2f}_angle_*.fits "
+                f"(every {_effects_full_example_every_n_angles(config)}th angle)"
                 if run_limits["write_full_frame_example"]
+                and _effects_full_example_every_n_angles(config) > 0
                 else "(not written)"
             ),
             "perfect_astro_sig_readout_angle_*_qe_" + f"{qe:04.2f}.fits",

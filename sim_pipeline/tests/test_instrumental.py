@@ -1113,8 +1113,8 @@ class TestDetectorEffects:
             "detector_systematics_switchboard": {
                 # listed out of order on purpose; False and unset are off
                 "read_noise": "True",
-                "gain_variability": "yes",
-                "persistence": "True",
+                "multiplicative_stateful_gain_variability": "yes",
+                "additive_stateful_persistence": "True",
                 "shot_noise": "True",
                 "hot_pixels": "1",
                 "additive_stateless_dark_current": "True",
@@ -1126,9 +1126,9 @@ class TestDetectorEffects:
         assert [e.name for e in effects] == [
             "additive_stateless_dark_current",
             "hot_pixels",
-            "persistence",
+            "additive_stateful_persistence",
             "shot_noise",
-            "gain_variability",
+            "multiplicative_stateful_gain_variability",
             "read_noise",
         ]
         assert "cosmic_rays" in caplog.text  # listed as off

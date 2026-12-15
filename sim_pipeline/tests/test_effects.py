@@ -16,8 +16,10 @@ from modules.core.instrumental.effect_testbench import (
 from modules.core.instrumental.effects import (
     EFFECT_REGISTRY,
     AdditiveEffect,
+    AdditiveStatefulPersistence,
     AdditiveStatelessDarkCurrent,
     MultiplicativeStatelessBadPixels,
+    MultiplicativeStatefulGainVariability,
     DetectorFrames,
     MultiplicativeEffect,
     ReadNoiseEffect,
@@ -185,7 +187,9 @@ class TestRegistry:
 
     def test_builtin_names_still_registered(self):
         for name in (
-            "persistence", "gain_variability", "one_over_f", "transfer_function",
+            "additive_stateful_persistence", "multiplicative_stateful_gain_variability",
+            "one_over_f",
+            "transfer_function",
             "aging_pixels", "cosmic_rays", "hot_pixels", "read_pattern", "bias",
             "additive_stateless_dark_current", "shot_noise", "read_noise",
         ):
@@ -195,14 +199,15 @@ class TestRegistry:
         names = [name for _, name in effect_order_table()]
         assert names == [
             "aging_pixels", "additive_stateless_dark_current", "hot_pixels",
-            "persistence", "shot_noise",
-            "cosmic_rays", "transfer_function", "gain_variability", "bias",
+            "additive_stateful_persistence", "shot_noise",
+            "cosmic_rays", "transfer_function",
+            "multiplicative_stateful_gain_variability", "bias",
             "read_pattern", "one_over_f", "read_noise",
             "multiplicative_stateless_bad_pixels",
         ]
 
     @pytest.mark.parametrize(
-        "name", ["persistence", "gain_variability", "one_over_f", "aging_pixels"]
+        "name", ["one_over_f", "aging_pixels"]
     )
     def test_placeholders_are_no_ops(self, name):
         effect = EFFECT_REGISTRY[name](SEEDED)
@@ -491,3 +496,119 @@ class TestBadPixels:
             MultiplicativeStatelessBadPixels(
                 {"detector_systematics_params": {"bad_pixels_fraction": "1.5"}}
             )
+
+
+class TestGainVariability:
+    PARAMS = {
+        "gain_variability_timescale_sec": "2.0",
+        "gain_variability_step_frac": "0.05",
+        "gain_variability_channels": "output_4_dark",
+    }
+    CONFIG = {
+        "detector_systematics_switchboard": {"seed": "9"},
+        "detector_systematics_params": PARAMS,
+    }
+
+    def _factors(self, config, channel_name, n_readouts=50):
+        effect = MultiplicativeStatefulGainVariability(config)
+        effect.begin_angle(0)
+        factors = []
+        for i in range(n_readouts):
+            frames = _big_frames(shape=(4, 4))
+            frames.channel_name = channel_name
+            frames.readout_index = i
+            factors.append(effect.factor(frames, i))
+        return np.array(factors)
+
+    def test_only_the_chosen_channel_varies(self):
+        assert np.all(self._factors(self.CONFIG, "output_3_dark") == 1.0)
+        factors = self._factors(self.CONFIG, "output_4_dark")
+        assert np.ptp(factors) > 0.0
+
+    def test_gain_stays_within_bounds(self):
+        config = {
+            **self.CONFIG,
+            "detector_systematics_params": {
+                **self.PARAMS, "gain_variability_step_frac": "0.5",
+            },
+        }
+        factors = self._factors(config, "output_4_dark", n_readouts=200)
+        bound = MultiplicativeStatefulGainVariability.max_gain_dev_frac
+        assert np.all(factors >= 1.0 - bound - 1e-12)
+        assert np.all(factors <= 1.0 + bound + 1e-12)
+
+    def test_fits_channel_names_accepted_and_unknown_rejected(self):
+        fits_named = {
+            **self.CONFIG,
+            "detector_systematics_params": {
+                **self.PARAMS, "gain_variability_channels": "CH4DK",
+            },
+        }
+        assert np.array_equal(
+            self._factors(fits_named, "output_4_dark"),
+            self._factors(self.CONFIG, "output_4_dark"),
+        )
+        with pytest.raises(ValueError, match="unknown channel"):
+            MultiplicativeStatefulGainVariability(
+                {"detector_systematics_params": {"gain_variability_channels": "CH5"}}
+            )
+
+    def test_passes_the_io_contract(self):
+        frames = {
+            name: synthetic_frames(n_readouts=5, channel_name=name, seed=i)
+            for i, name in enumerate(["output_3_dark", "output_4_dark"])
+        }
+        report = check_effect_io(
+            MultiplicativeStatefulGainVariability(self.CONFIG), frames,
+            kind="multiplicative",
+        )
+        assert all(report.values())
+
+
+class TestPersistence:
+    CONFIG = {
+        "detector_systematics_switchboard": {"seed": "3"},
+        "detector_systematics_params": {
+            "persistence_fraction": "0.01",
+            "persistence_tau_s": "20.0",
+        },
+    }
+
+    def test_decaying_copies_of_previous_readouts(self):
+        effect = AdditiveStatefulPersistence(self.CONFIG)
+        effect.begin_angle(0)
+        t_frame = 10.0
+        totals, added = [], []
+        for i in range(8):
+            frames = _frames(readout_index=i)
+            frames.t_frame_s = t_frame
+            frames.source_e["star"] = frames.source_e["star"] * (i + 1)
+            totals.append(frames.total_e.copy())  # as it reaches the effect
+            systematics_in = frames.systematics_e.copy()
+            effect.apply(frames, i)
+            added.append(frames.systematics_e - systematics_in)
+        assert np.all(added[0] == 0.0)  # no history at the first readout
+        n_keep = effect.illum_history_length
+        for i in range(1, 8):
+            expected = sum(
+                0.01 * totals[i - lag] * np.exp(-lag * t_frame / 20.0)
+                for lag in range(1, min(i, n_keep) + 1)
+            )
+            np.testing.assert_allclose(added[i], expected)
+
+    def test_rejects_bad_parameters(self):
+        for key, value in (("persistence_fraction", "-1"), ("persistence_tau_s", "0")):
+            with pytest.raises(ValueError, match=key):
+                AdditiveStatefulPersistence(
+                    {"detector_systematics_params": {key: value}}
+                )
+
+    def test_passes_the_io_contract(self):
+        frames = {
+            name: synthetic_frames(n_readouts=8, channel_name=name, seed=i)
+            for i, name in enumerate(["output_3_dark", "output_4_dark"])
+        }
+        report = check_effect_io(
+            AdditiveStatefulPersistence(self.CONFIG), frames, kind="additive"
+        )
+        assert all(report.values())
